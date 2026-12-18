@@ -20,7 +20,7 @@
 const fs = require('fs');
 const path = require('path');
 
-const REPO = path.resolve(__dirname, '..', '..', 'tsh-auto-brush');
+const REPO = path.resolve(__dirname, '..');
 const OUT = path.join(REPO, 'tsh-auto-brush.user.js');
 const ENGINES = path.join(REPO, 'engines');
 
@@ -129,13 +129,16 @@ const META = `// ==UserScript==
 // @author       WASD258-jpg
 // @match        *://www.tsinghuaelt.com/*
 // @run-at       document-idle
-// @grant        none
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_xmlhttpRequest
+// @connect      *
 // @license      GPL-3.0-only
 // @icon         https://www.tsinghuaelt.com/favicon.ico
-// @homepageURL  https://github.com/WASD258-jpg/tsh-auto-brush
-// @supportURL   https://github.com/WASD258-jpg/tsh-auto-brush/issues
-// @updateURL    https://github.com/WASD258-jpg/tsh-auto-brush/raw/main/tsh-auto-brush.user.js
-// @downloadURL  https://github.com/WASD258-jpg/tsh-auto-brush/raw/main/tsh-auto-brush.user.js
+// @homepageURL  https://github.com/theoriginblack/tsh-auto-brush
+// @supportURL   https://github.com/theoriginblack/tsh-auto-brush/issues
+// @updateURL    https://github.com/theoriginblack/tsh-auto-brush/raw/main/tsh-auto-brush.user.js
+// @downloadURL  https://github.com/theoriginblack/tsh-auto-brush/raw/main/tsh-auto-brush.user.js
 // ==/UserScript==
 
 /*

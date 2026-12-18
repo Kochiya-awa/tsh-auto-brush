@@ -1,6 +1,8 @@
 <h1 align="center">🛠️ TSH自动刷课</h1>
 
-<p align="center"><strong>v2.3.0 · 双引擎版 · 新站已实测</strong></p>
+<p align="center"><strong>v2.3.1 · 双引擎版 · Fork 修改版</strong></p>
+
+> 本仓库基于 [WASD258-jpg/tsh-auto-brush](https://github.com/WASD258-jpg/tsh-auto-brush)（`v2.3.0`）Fork 并于 **2026-12-18** 进行了修改，继续遵循 `GPL-3.0-only` 协议。完整改动见 [CHANGELOG.md](CHANGELOG.md)。
 
 <p align="center">
   <em>清华社英语在线（www.tsinghuaelt.com）油猴脚本。自动答题、章节推进、查成绩、学习时长保活。<br>
@@ -58,7 +60,8 @@
 
 | 版本 | 说明 |
 | --- | --- |
-| **v2.3.0** | **策略感知版**（当前）—— 作答前先分清学习模式，仅在安全模式下试错 |
+| **v2.3.1** | **Fork 修复与增强版**（2026-12-18）—— 见 [CHANGELOG.md](CHANGELOG.md) |
+| v2.3.0 | 策略感知版（上游基线）—— 作答前先分清学习模式，仅在安全模式下试错 |
 | v2.1.0 | 双引擎版 —— 新旧两站通用 |
 | v2.0.0 | 仅新版。已被 v2.1.0 取代 |
 | v1.1.2 | 仅旧站。已被 v2.1.0 取代 |

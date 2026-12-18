@@ -1,18 +1,21 @@
 // ==UserScript==
 // @name         TSH自动刷课
-// @version      2.3.0
+// @version      2.3.1
 // @namespace    wasd258-jpg.tsh-autobrush
 // @description  清华社英语在线自动刷课（双引擎版）。自动识别站点版本：新版 /course_center/reader/ 与旧站 /legacy/ 均支持，装一次即可。功能：自动答题+章节推进+查成绩+学习时长保活。新版支持单选/多选/判断/填空/下拉/拖拽；语音题需真人录音。含结构自检。
 // @author       WASD258-jpg
 // @match        *://www.tsinghuaelt.com/*
 // @run-at       document-idle
-// @grant        none
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_xmlhttpRequest
+// @connect      *
 // @license      GPL-3.0-only
 // @icon         https://www.tsinghuaelt.com/favicon.ico
-// @homepageURL  https://github.com/WASD258-jpg/tsh-auto-brush
-// @supportURL   https://github.com/WASD258-jpg/tsh-auto-brush/issues
-// @updateURL    https://github.com/WASD258-jpg/tsh-auto-brush/raw/main/tsh-auto-brush.user.js
-// @downloadURL  https://github.com/WASD258-jpg/tsh-auto-brush/raw/main/tsh-auto-brush.user.js
+// @homepageURL  https://github.com/theoriginblack/tsh-auto-brush
+// @supportURL   https://github.com/theoriginblack/tsh-auto-brush/issues
+// @updateURL    https://github.com/theoriginblack/tsh-auto-brush/raw/main/tsh-auto-brush.user.js
+// @downloadURL  https://github.com/theoriginblack/tsh-auto-brush/raw/main/tsh-auto-brush.user.js
 // ==/UserScript==
 
 /*
@@ -23,7 +26,7 @@
 (function () {
 'use strict';
 
-const SCRIPT_VERSION = '2.3.0'; // 与 @version 保持一致
+const SCRIPT_VERSION = '2.3.1'; // 与 @version 保持一致
 
 // ============================================================================
 // 1. 新站契约常量（逆向自线上产物，构建版本 20260930165203）
@@ -112,17 +115,85 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const rnd = (a, b) => a + Math.floor(Math.random() * (b - a));
 const log = (...a) => { try { console.log('[刷课]', ...a); } catch (e) {} };
 
+// 兼容安全整数与 16+ 位雪花 ID：安全整数转 Number（兼容既有接口/测试契约），超界保留 String 防精度丢失
+function toSafeId(v) {
+    if (v === undefined || v === null || v === '') return null;
+    const s = String(v).trim();
+    if (!/^\d+$/.test(s)) return s;
+    const n = Number(s);
+    return Number.isSafeInteger(n) ? n : s;
+}
+
+// 隔离存储（优先 GM_getValue/GM_setValue，避免密钥暴露在页面 localStorage）
+function secretGet(key) {
+    try {
+        if (typeof GM_getValue === 'function') {
+            const v = GM_getValue(key, null);
+            if (v !== null && v !== undefined && v !== '') return String(v);
+            try {
+                const legacy = localStorage.getItem(key);
+                if (legacy) {
+                    if (typeof GM_setValue === 'function') GM_setValue(key, legacy);
+                    localStorage.removeItem(key);
+                    return legacy;
+                }
+            } catch (e) {}
+            return null;
+        }
+        return localStorage.getItem(key);
+    } catch (e) { return null; }
+}
+function secretSet(key, val) {
+    try {
+        const s = String(val);
+        if (typeof GM_setValue === 'function') {
+            GM_setValue(key, s);
+            try { localStorage.removeItem(key); } catch (e) {}
+            return;
+        }
+        localStorage.setItem(key, s);
+    } catch (e) {}
+}
+
+// 跨域 POST（优先 GM_xmlhttpRequest 绕过 CORS，测试/无权限环境回退 fetch）
+async function httpPost(url, headers, body, timeoutMs) {
+    if (typeof GM_xmlhttpRequest === 'function') {
+        return new Promise((resolve, reject) => {
+            GM_xmlhttpRequest({
+                method: 'POST',
+                url,
+                headers,
+                data: body,
+                timeout: timeoutMs || 30000,
+                onload: (r) => resolve({
+                    ok: r.status >= 200 && r.status < 300,
+                    status: r.status,
+                    text: async () => String(r.responseText || ''),
+                    json: async () => JSON.parse(r.responseText || '{}')
+                }),
+                onerror: () => reject(new Error('网络错误')),
+                ontimeout: () => { const err = new Error('请求超时'); err.name = 'AbortError'; reject(err); }
+            });
+        });
+    }
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), timeoutMs || 30000);
+    try {
+        return await fetch(url, { method: 'POST', headers, body, signal: ctrl.signal });
+    } finally { clearTimeout(t); }
+}
+
 // 派发完整鼠标序列（antd 组件监听 pointer/mouse 组合，顺序须与真实浏览器一致）
 function click(el) {
     if (!el) return false;
-    el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+    el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
     return true;
 }
 function clickSeq(el) {
     if (!el) return false;
     const r = el.getBoundingClientRect();
     const x = r.left + r.width / 2, y = r.top + r.height / 2;
-    const base = { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y };
+    const base = { bubbles: true, cancelable: true, clientX: x, clientY: y };
     el.dispatchEvent(new PointerEvent('pointerdown', Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 1 }, base)));
     el.dispatchEvent(new MouseEvent('mousedown', Object.assign({ button: 0, buttons: 1 }, base)));
     el.dispatchEvent(new PointerEvent('pointerup', Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 0 }, base)));
@@ -133,8 +204,12 @@ function clickSeq(el) {
 // 写入文本（适配 React/Vue 受控组件：先置原生值再派发 input/change）
 function fillInput(el, val) {
     if (!el) return false;
-    const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-    const setter = Object.getOwnPropertyDescriptor(proto, 'value');
+    const isTA = el.tagName === 'TEXTAREA';
+    const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    const ctor = isTA
+        ? (win.HTMLTextAreaElement || (typeof HTMLTextAreaElement !== 'undefined' ? HTMLTextAreaElement : null))
+        : (win.HTMLInputElement || (typeof HTMLInputElement !== 'undefined' ? HTMLInputElement : null));
+    const setter = ctor && ctor.prototype ? Object.getOwnPropertyDescriptor(ctor.prototype, 'value') : null;
     if (setter && setter.set) setter.set.call(el, val); else el.value = val;
     el.dispatchEvent(new Event('input', { bubbles: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
@@ -222,45 +297,62 @@ async function api(path, opts) {
     if (opts.data !== undefined) init.body = JSON.stringify(opts.data);
 
     let resp;
+    const fullUrl = url + qs;
+    _trackOwnUrl(fullUrl);
     try {
-        resp = await fetch(url + qs, init);
+        resp = await fetch(fullUrl, init);
     } catch (e) {
+        _untrackOwnUrl(fullUrl);
         return { code: -1, message: '网络错误：' + e.message, data: null };
     }
-    let body;
-    try { body = await resp.json(); } catch (e) { return { code: resp.status, message: '响应非 JSON（HTTP ' + resp.status + '）', data: null }; }
+    // 限流（即使非 JSON 响应也进入冷却）
+    if (resp.status === 429) {
+        enterRateLimit();
+        return { code: 429, message: '触发限流，已冷却 ' + (RATE_LIMIT_COOLDOWN_MS / 1000) + 's', data: null, _rateLimited: true };
+    }
+    let body = null;
+    let isJson = true;
+    try { body = await resp.json(); } catch (e) { isJson = false; }
 
-    // 限流：进入本地冷却
-    if (resp.status === 429 || (body && body.code === 429)) {
+    if (body && body.code === 429) {
         enterRateLimit();
         return { code: 429, message: '触发限流，已冷却 ' + (RATE_LIMIT_COOLDOWN_MS / 1000) + 's', data: null, _rateLimited: true };
     }
 
-    // 令牌过期：尝试刷新一次后重试
-    if (body && body.code === 401 && !opts._retried) {
+    // 令牌过期：支持非 JSON 401 响应，尝试刷新一次后重试
+    if ((resp.status === 401 || (body && body.code === 401)) && !opts._retried) {
         const ok = await refreshToken();
         if (ok) { opts._retried = true; return api(path, opts); }
     }
+    if (!isJson) return { code: resp.status, message: '响应非 JSON（HTTP ' + resp.status + '）', data: null };
     return body;
 }
 
+let _refreshPromise = null;
 async function refreshToken() {
-    const t = getToken(), rt = getRefreshToken();
-    if (!t || !rt) return false;
-    try {
-        const resp = await fetch(API_BASE + '/user/refresh/token', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json;charset=UTF-8', [TOKEN_HEADER]: t, [REFRESH_HEADER]: rt },
-            body: '{}'
-        });
-        const b = await resp.json();
-        if (b && b.code === 200 && b.data && b.data.token) {
-            localStorage.setItem(TOKEN_KEY, b.data.token);
-            if (b.data.refreshToken) localStorage.setItem(REFRESH_KEY, b.data.refreshToken);
-            return true;
-        }
-    } catch (e) {}
-    return false;
+    if (_refreshPromise) return _refreshPromise;
+    _refreshPromise = (async () => {
+        const t = getToken(), rt = getRefreshToken();
+        if (!t || !rt) return false;
+        try {
+            const resp = await fetch(API_BASE + '/user/refresh/token', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json;charset=UTF-8', [TOKEN_HEADER]: t, [REFRESH_HEADER]: rt },
+                credentials: 'omit',
+                body: '{}'
+            });
+            if (resp.status === 429) { enterRateLimit(); return false; }
+            if (!resp.ok) return false;
+            const b = await resp.json();
+            if (b && b.code === 200 && b.data && b.data.token) {
+                localStorage.setItem(TOKEN_KEY, b.data.token);
+                if (b.data.refreshToken) localStorage.setItem(REFRESH_KEY, b.data.refreshToken);
+                return true;
+            }
+        } catch (e) {}
+        return false;
+    })();
+    try { return await _refreshPromise; } finally { _refreshPromise = null; }
 }
 
 // --- 内容与题目 ---
@@ -309,10 +401,44 @@ const apiGetCourseDetail = (courseId) => api('/course/' + courseId + '/detail');
 // 4. 路由与页面识别
 // ============================================================================
 
+// 站点 SPA 点侧边栏/翻页时不改 URL，通过 Resource Timing 捕获页面自己发出的最新取题请求
+let _observedContentId = null;
+let _perfScannedIdx = 0;
+const _ownApiUrls = new Map();
+
+function _trackOwnUrl(fullUrl) {
+    if (typeof performance === 'undefined' || typeof performance.getEntriesByType !== 'function') return;
+    _ownApiUrls.set(fullUrl, (_ownApiUrls.get(fullUrl) || 0) + 1);
+}
+function _untrackOwnUrl(fullUrl) {
+    const n = (_ownApiUrls.get(fullUrl) || 0) - 1;
+    if (n <= 0) _ownApiUrls.delete(fullUrl);
+    else _ownApiUrls.set(fullUrl, n);
+}
+function syncObservedRoute() {
+    try {
+        if (typeof performance === 'undefined' || typeof performance.getEntriesByType !== 'function') return;
+        const entries = performance.getEntriesByType('resource') || [];
+        if (entries.length < _perfScannedIdx) _perfScannedIdx = 0;
+        for (let i = _perfScannedIdx; i < entries.length; i++) {
+            const name = entries[i] && entries[i].name ? String(entries[i].name) : '';
+            if (!name || !name.startsWith(API_BASE)) continue;
+            if (_ownApiUrls.get(name)) {
+                _untrackOwnUrl(name);
+                continue;
+            }
+            const mc = name.match(/\/question\/echo\/content\/(\d+)\/answer/);
+            if (mc) _observedContentId = toSafeId(mc[1]);
+        }
+        _perfScannedIdx = entries.length;
+    } catch (e) {}
+}
+
 // 阅读器路由：/course_center/reader/{Textbook|StudentCourse|PublicCourse}/{bizId}?catalogId=&contentId=
 function parseReaderRoute() {
     const m = location.pathname.match(/\/course_center\/reader\/([^/]+)\/(\d+)/i);
     if (!m) return null;
+    syncObservedRoute();
     const q = new URLSearchParams(location.search);
     const rawType = m[1];
     let contentType = CT.TEXTBOOK;
@@ -322,12 +448,16 @@ function parseReaderRoute() {
     // 实测：content_type=2 时 student_course 取题返回 200。
     if (/student_?course/i.test(rawType)) contentType = CT.STUDENT_COURSE;
     else if (/public_?course/i.test(rawType)) contentType = CT.STUDENT_COURSE; // 公共课与课程同走 content_type=2
+    const urlCat = toSafeId(q.get('catalogId'));
+    const urlContent = toSafeId(q.get('contentId'));
+    const switchedInSpa = _observedContentId !== null && String(_observedContentId) !== String(urlContent);
     return {
         type: rawType,
         contentType: contentType,
         bizId: m[2],
-        catalogId: q.get('catalogId') ? Number(q.get('catalogId')) : null,
-        contentId: q.get('contentId') ? Number(q.get('contentId')) : null
+        // 若检测到 SPA 内部已切到新 contentId（URL 未更新），不沿用过期的 URL catalogId
+        catalogId: switchedInSpa ? null : urlCat,
+        contentId: _observedContentId !== null ? _observedContentId : urlContent
     };
 }
 
@@ -389,6 +519,10 @@ async function loadCoursePolicy(force) {
     if (!r) return null;
     const key = r.bizId + '|' + r.contentType;
     if (!force && coursePolicy && coursePolicy.key === key) return coursePolicy;
+    if (r.contentType === CT.TEXTBOOK) {
+        coursePolicy = { key: key, loaded: false, error: '教材模式无课程判分策略' };
+        return coursePolicy;
+    }
 
     const resp = await apiGetCourseDetail(r.bizId);
     if (!resp || resp.code !== 200 || !resp.data) {
@@ -450,11 +584,62 @@ function answerRevealThreshold(p) {
 // （站点模板：div.exercise-item[data-child-question-id] 位于父题 div.exercise-item 之内）。
 // 若直接 querySelectorAll('.exercise-item') 会把子题一并收进来，导致题卡索引错位、
 // 答案与题目错配。因此必须过滤掉"祖先中已有 .exercise-item"的节点。
+function isElementVisible(el) {
+    if (!el) return false;
+    if (typeof getComputedStyle === 'function') {
+        let cur = el;
+        while (cur && cur.nodeType === 1) {
+            const st = getComputedStyle(cur);
+            if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+            cur = cur.parentElement;
+        }
+    }
+    if (typeof el.getBoundingClientRect === 'function') {
+        const r = el.getBoundingClientRect();
+        if (r && r.width === 0 && r.height === 0) return false;
+    }
+    return true;
+}
+
+// 站点 SPA 会把其他章节的 .unit-exercise-preview 保留在 DOM 里（隐藏或移出视口），
+// 不能用 $1('.unit-exercise-preview') 盲取第一个。
+function getActivePreviewRoot() {
+    const previews = $(SEL.exercisePreview);
+    if (!previews.length) return $1(SEL.readerRoot) || document;
+    const vis = previews.filter(isElementVisible);
+    const pool = vis.length ? vis : previews;
+    if (pool.length === 1) return pool[0];
+    const r = parseReaderRoute();
+    if (r && r.contentId) {
+        const byContent = pool.find(p => {
+            let cur = p;
+            while (cur) {
+                if (cur.dataset && String(cur.dataset.contentId) === String(r.contentId)) return true;
+                cur = cur.parentElement;
+            }
+            return false;
+        });
+        if (byContent) return byContent;
+    }
+    const vh = (typeof window !== 'undefined' && window.innerHeight) ? window.innerHeight : 800;
+    const mid = vh / 2;
+    let best = pool[0], bestDist = Infinity;
+    for (const p of pool) {
+        const rc = p.getBoundingClientRect ? p.getBoundingClientRect() : null;
+        if (!rc) continue;
+        const dist = rc.bottom < 0 ? (-rc.bottom)
+            : (rc.top > vh ? rc.top - vh : Math.abs((rc.top + rc.bottom) / 2 - mid) * 0.01);
+        if (dist < bestDist) { bestDist = dist; best = p; }
+    }
+    return best;
+}
+
 function getExerciseItems() {
     const root = $1(SEL.readerRoot);
     if (!root) return [];
-    let items = $(SEL.exerciseItem, root);
-    if (!items.length) items = $(SEL.exercisePreview + ' ' + SEL.exerciseItem);
+    const scope = getActivePreviewRoot();
+    let items = $(SEL.exerciseItem, scope);
+    if (!items.length && scope !== root) items = $(SEL.exerciseItem, root);
     if (!items.length) return [];
     const top = items.filter(el => {
         let p = el.parentElement;
@@ -464,7 +649,9 @@ function getExerciseItems() {
         }
         return true;
     });
-    return top.length ? top : items;
+    const list = top.length ? top : items;
+    const vis = list.filter(isElementVisible);
+    return vis.length ? vis : list;
 }
 
 // ============================================================================
@@ -479,8 +666,9 @@ function detectType(el) {
     if (has('.role-play-course-container')) return TYPE.ORAL_ROLEPLAY;
     if (has('.zty-exercise-view-main.listen-repeat-view')) return TYPE.ORAL_FOLLOW;
     if (has('.oral-brief-course-do') || has('.oral-brief-course-done')) return TYPE.ORAL_SPEAK;
-    if (has('.drag-drop-container')) return TYPE.DRAG_ONE;
-    if (has('.judge-option-item')) return TYPE.JUDGE;
+    if (has('.drag-drop-container') || has('.drop-zone-item-wrapper') || has('.drag-item')) return TYPE.DRAG_ONE;
+    if (has('.judge-main')) return TYPE.JUDGE_HIGH;
+    if (has('.judge-option-item')) return $('.judge-option-item', el).length > 1 ? TYPE.JUDGE_HIGH : TYPE.JUDGE;
     if (has('.zty-exercise-item-fill-blank-do') || has('span.zty-exercise-item-fill-blank-do')) return TYPE.FILL;
     if (has('input[type="radio"]') || has('.ant-radio-wrapper') || has('.ant-radio-group')) return TYPE.SINGLE;
     if (has('input[type="checkbox"]') || has('.ant-checkbox-wrapper') || has('.ant-checkbox-group')) return TYPE.MULTIPLE;
@@ -515,14 +703,22 @@ function getOptions(el) {
 // 点击选项（优先点内部可聚焦控件，antd 需要点到 input 才触发表单变更）
 function selectOption(optEl) {
     if (!optEl) return false;
-    const input = $1('input', optEl);
-    if (input && !input.disabled) {
-        clickSeq(optEl);
-        // antd 受控组件：直接点 input 更可靠
+    const input = optEl.tagName === 'INPUT' ? optEl : $1('input', optEl);
+    if (input) {
+        if (input.disabled) return false;
+        const isRadio = (input.type || (input.getAttribute && input.getAttribute('type'))) === 'radio';
+        const before = Boolean(input.checked);
         try { input.click(); } catch (e) {}
+        if (isRadio) {
+            // 单选框二次点击是幂等的；若 Vue/antd 监听在外层 wrapper，补一次 clickSeq + change
+            if (!input.checked && optEl !== input) clickSeq(optEl);
+            try { input.dispatchEvent(new Event('change', { bubbles: true })); } catch (e) {}
+        } else if (Boolean(input.checked) === before && optEl !== input) {
+            clickSeq(optEl);
+        }
         return true;
     }
-    const inner = $1('.option-content', optEl) || optEl;
+    const inner = $1('.ant-radio-inner, .option-content', optEl) || optEl;
     return clickSeq(inner);
 }
 
@@ -548,11 +744,12 @@ function markAnswered(q, value, card) {
     // （实测与 extension[].idx 一致）。若写成裸值数组，服务端会整题判错：
     // 实测提交 ["surrogate","hyena",…] 得到 rightRate 0，而 [{idx,answer},…] 才是正常格式。
     if (card && AI_FILL_TYPES.has(q.type)) {
-        const blanks = $('.zty-exercise-item-fill-blank-do', card);
+        let blanks = $('.zty-exercise-item-fill-blank-do', card);
+        if (!blanks.length) blanks = $('input[type="text"], input:not([type])', card);
         const vals = Array.isArray(value) ? value : [value];
         if (blanks.length) {
             q.doRecord = JSON.stringify(blanks.map((b, i) => ({
-                idx: b.id,
+                idx: b.id || (b.dataset && b.dataset.idx) || String(i),
                 answer: String(vals[i] == null ? '' : vals[i])
             })));
             return;
@@ -568,8 +765,8 @@ function buildAnswerMap(respData) {
     if (!respData) return map;
     const list = respData.questionAnswerItemVOList || [];
     list.forEach(it => {
-        const id = Number(it.questionId);
-        if (!Number.isFinite(id)) return;
+        const id = toSafeId(it.questionId);
+        if (id === null) return;
         map.set(id, {
             answer: it.answer,
             userAnswer: it.userAnswer,
@@ -606,36 +803,54 @@ function decodeAnswer(raw, type) {
 // 这类无法自动作答，返回 null 交由调用方跳过。
 const ANSWER_VARIES_RE = /answers?\s+will\s+vary|answers?\s+may\s+vary|言之有理|答案不唯一/i;
 
+function pickFirstFillVariant(text) {
+    const s = String(text == null ? '' : text).trim();
+    if (!s) return '';
+    // 先按分号拆（不会误伤普通网址/日期）
+    const first = s.split(/\s*[;；]\s*/).map(t => t.trim()).filter(Boolean)[0] || s;
+    // 保留 URL/域名路径（含无协议头的 www.englang.com/info_courses、example.com/a）与纯数字日期/分数
+    if (/^(?:https?:\/\/|www\.)/i.test(first)
+        || /^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/[^\s]*)+$/i.test(first)
+        || /^\d+(?:\/\d+)+$/.test(first)) {
+        return first;
+    }
+    const parts = first.split(/\s*[\/／]\s*/).map(t => t.trim()).filter(Boolean);
+    return parts[0] || first;
+}
+
 function normalizeFillAnswer(raw) {
     let v = raw;
     if (typeof v === 'string') {
         const s = v.trim();
         if (!s) return null;
-        try { v = JSON.parse(s); } catch (e) { return s; }   // 普通文本答案
+        try { v = JSON.parse(s); } catch (e) { return ANSWER_VARIES_RE.test(s) ? null : pickFirstFillVariant(s); }   // 普通文本答案
     }
     if (Array.isArray(v)) {
         const structured = v.some(x => x && typeof x === 'object' &&
             (x.standardAnswer !== undefined || x.val !== undefined));
-        if (!structured) return v.map(x => String(x == null ? '' : x));
+        if (!structured) {
+            const rawArr = v.map(x => String(x == null ? '' : x).trim());
+            if (!rawArr.some(Boolean) || rawArr.some(s => ANSWER_VARIES_RE.test(s))) return null;
+            return rawArr.map(pickFirstFillVariant);
+        }
         const out = v.map(x => {
             if (!x || typeof x !== 'object') return String(x == null ? '' : x);
             const sa = String(x.standardAnswer == null ? '' : x.standardAnswer).trim();
             if (sa) return sa;
-            const vals = String(x.val == null ? '' : x.val).split(';').map(t => t.trim()).filter(Boolean);
-            return vals[0] || '';
+            return String(x.val == null ? '' : x.val).trim();
         });
         // 全部为空、或出现"答案多样"提示 → 无法自动作答
         if (!out.some(s => s)) return null;
         if (out.some(s => ANSWER_VARIES_RE.test(s))) return null;
-        return out;
+        return out.map(pickFirstFillVariant);
     }
     if (v && typeof v === 'object') {
         const sa = String(v.standardAnswer == null ? '' : v.standardAnswer).trim();
-        if (sa) return ANSWER_VARIES_RE.test(sa) ? null : sa;
-        const vals = String(v.val == null ? '' : v.val).split(';').map(t => t.trim()).filter(Boolean);
-        return vals[0] || null;
+        if (sa) return ANSWER_VARIES_RE.test(sa) ? null : pickFirstFillVariant(sa);
+        const val = String(v.val == null ? '' : v.val).trim();
+        return val && !ANSWER_VARIES_RE.test(val) ? pickFirstFillVariant(val) : null;
     }
-    return v == null ? null : String(v);
+    return v == null ? null : pickFirstFillVariant(v);
 }
 
 // ============================================================================
@@ -645,10 +860,10 @@ function normalizeFillAnswer(raw) {
 const AI_STORAGE_KEY = 'tsh_auto_brush_ai';
 let aiConfig = { enabled: false, baseUrl: '', apiKey: '', model: '', format: 'auto' };
 function loadAiConfig() {
-    try { const s = localStorage.getItem(AI_STORAGE_KEY); if (s) aiConfig = Object.assign(aiConfig, JSON.parse(s)); } catch (e) {}
+    try { const s = secretGet(AI_STORAGE_KEY); if (s) aiConfig = Object.assign(aiConfig, JSON.parse(s)); } catch (e) {}
 }
 function saveAiConfig() {
-    try { localStorage.setItem(AI_STORAGE_KEY, JSON.stringify(aiConfig)); } catch (e) {}
+    try { secretSet(AI_STORAGE_KEY, JSON.stringify(aiConfig)); } catch (e) {}
 }
 function aiEnabled() { return !!(aiConfig.enabled && aiConfig.baseUrl && aiConfig.apiKey && aiConfig.model); }
 
@@ -689,10 +904,6 @@ async function aiAsk(prompt) {
     if (!aiEnabled()) return null;
     const fmt = aiFormat();
     const url = aiEndpoint();
-    const ctrl = new AbortController();
-    // 超时要给足：推理模型会先写很长的思维链，实测单次可达 15s 以上，
-    // 25s 会在复杂题上误判为超时。
-    const timer = setTimeout(() => ctrl.abort(), 90000);
     try {
         let headers, body;
         if (fmt === 'anthropic') {
@@ -725,7 +936,7 @@ async function aiAsk(prompt) {
                 max_tokens: aiMaxTokens()
             };
         }
-        const resp = await fetch(url, { method: 'POST', headers: headers, body: JSON.stringify(body), signal: ctrl.signal });
+        const resp = await httpPost(url, headers, JSON.stringify(body), 90000);
         if (!resp.ok) {
             let detail = '';
             try { detail = (await resp.text()).slice(0, 160); } catch (e) {}
@@ -748,9 +959,12 @@ async function aiAsk(prompt) {
         }
         return typeof c === 'string' && c.trim() ? c.trim() : null;
     } catch (e) {
-        status('AI 请求失败（' + (e.name === 'AbortError' ? '超时' : '网络') + '）');
+        const msg = e && e.message ? String(e.message) : '';
+        log('AI 请求异常', msg || e);
+        const label = e && e.name === 'AbortError' ? '超时' : (/^HTTP\s+\d+/.test(msg) ? msg.slice(0, 60) : '网络');
+        status('AI 请求失败（' + label + '）');
         return null;
-    } finally { clearTimeout(timer); }
+    }
 }
 
 // ---- AI 补答 ----
@@ -816,9 +1030,12 @@ function gradedKindOf(item) {
 
 function htmlToText(html) {
     if (!html) return '';
-    const d = document.createElement('div');
-    d.innerHTML = String(html);
-    return (d.textContent || '').replace(/\s+/g, ' ').trim();
+    const s = String(html);
+    if (typeof DOMParser !== 'undefined') {
+        const doc = new DOMParser().parseFromString(s, 'text/html');
+        return ((doc.body && doc.body.textContent) || '').replace(/\s+/g, ' ').trim();
+    }
+    return s.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
 // extension 在接口里是 JSON 字符串；fill_base 等题型为空串，解析失败返回 null
@@ -884,6 +1101,20 @@ function buildAIPrompt(q) {
         return L.join('\n');
     }
 
+    if (type === TYPE.JUDGE_HIGH) {
+        const L = ['这是一道英语多小题判断题（每题回答 T 表示正确，F 表示错误）。'];
+        if (stem) L.push('题目：' + stem);
+        const topics = ext && Array.isArray(ext.topic) ? ext.topic : [];
+        topics.forEach((t, i) => {
+            const txt = htmlToText(typeof t === 'string' ? t : (t.val || t.title || t.stem || ''));
+            if (txt) L.push((i + 1) + '. ' + txt);
+        });
+        context.forEach(c => L.push(c));
+        L.push('');
+        L.push('每行只写一个字母 T 或 F，不要编号，不要解释。');
+        return L.join('\n');
+    }
+
     if (AI_FILL_TYPES.has(type)) {
         const n = countBlanks(q);
         const L = ['这是一道英语填空题，请根据句意填出每个空。'];
@@ -919,12 +1150,27 @@ function aiAnswerToValue(reply, q) {
 
     if (type === TYPE.SINGLE || type === TYPE.MULTIPLE) {
         const opts = Array.isArray(ext) ? ext : [];
-        // 优先匹配选项字母
-        let letters = (raw.toUpperCase().match(/[A-Z]/g) || []).filter(l => AI_LETTERS.indexOf(l) >= 0);
+        const maxLen = opts.length > 0 ? opts.length : AI_LETTERS.length;
+        // 去掉常见前缀（避免 "Answer: B" 把 A/N/S/W/E/R 当成选项）
+        const cleaned = raw.replace(/^\s*(?:answer|answers|ans|答案|正确答案)\s*[:：]?\s*/i, '').trim();
+        let letters;
+        if (/^[A-Za-z,\s、;；]+$/.test(cleaned)) {
+            letters = cleaned.toUpperCase().match(/[A-Z]/g) || [];
+        } else {
+            const matches = cleaned.toUpperCase().match(/\b[A-Z]\b/g) || [];
+            letters = matches;
+        }
+        letters = letters.filter(l => {
+            const idx = AI_LETTERS.indexOf(l);
+            return idx >= 0 && idx < maxLen;
+        });
         // 兜底：AI 直接回了选项原文
         if (!letters.length && opts.length) {
             const hits = [];
-            opts.forEach((o, i) => { if (raw.indexOf(htmlToText(o.val)) >= 0) hits.push(i); });
+            opts.forEach((o, i) => {
+                const txt = htmlToText(o && o.val);
+                if (txt && raw.toLowerCase().indexOf(txt.toLowerCase()) >= 0) hits.push(i);
+            });
             if (hits.length) {
                 return type === TYPE.MULTIPLE ? hits.map(i => optionValue(opts, i)) : optionValue(opts, hits[0]);
             }
@@ -938,10 +1184,29 @@ function aiAnswerToValue(reply, q) {
     }
 
     if (type === TYPE.JUDGE) {
-        // 站点判断题的提交值是裸标量 "1"(正确) / "0"(错误)
-        if (/^\s*(A|T|TRUE|对|正确|是)\b/i.test(raw) || /^(A|T)$/i.test(raw)) return '1';
-        if (/^\s*(B|F|FALSE|错|错误|否)\b/i.test(raw) || /^(B|F)$/i.test(raw)) return '0';
+        // 站点判断题的提交值是裸标量 "1"(正确) / "0"(错误)；中文词后不用 \b，避免遇中文标点失效
+        const end = '(?:$|\\s|[.,，。、!！:：)）])';
+        if (new RegExp('^\\s*(?:A|T|TRUE|对|正确|是)' + end, 'i').test(raw)) return '1';
+        if (new RegExp('^\\s*(?:B|F|FALSE|错|错误|否)' + end, 'i').test(raw)) return '0';
         return null;
+    }
+
+    if (type === TYPE.JUDGE_HIGH) {
+        const optList = ext && Array.isArray(ext.option) ? ext.option : [];
+        const findVal = (isTrue) => {
+            const re = isTrue ? /^(T|TRUE|对|正确|1)$/i : /^(F|FALSE|错|错误|0)$/i;
+            const hit = optList.find(o => o && re.test(String(o.val || '').trim()));
+            return hit && hit.idx ? String(hit.idx) : (isTrue ? 'T' : 'F');
+        };
+        const lines = raw.split(/\r?\n/)
+            .map(s => s.replace(/^\s*(?:\d+[.、)]|[-*])\s*/, '').trim())
+            .filter(Boolean);
+        const out = [];
+        for (const line of lines) {
+            if (/^(?:T|TRUE|A|对|正确|是)(?:$|\s|[.,，。])/i.test(line)) out.push(findVal(true));
+            else if (/^(?:F|FALSE|B|错|错误|否)(?:$|\s|[.,，。])/i.test(line)) out.push(findVal(false));
+        }
+        return out.length ? out : null;
     }
 
     if (AI_FILL_TYPES.has(type)) {
@@ -966,17 +1231,20 @@ function optionValue(opts, i) {
     return String(i);
 }
 
-// 对给定题目逐题调用 AI 并写入 DOM
+// 对给定题目逐题调用 AI 并写入 DOM（支持组合题展开为子题）
 async function fillByAI(questions) {
-    const items = getExerciseItems();
     const list = (currentResp && currentResp.questionVOList) || [];
-    if (!items.length || !questions.length) return { filled: 0, total: questions.length, failed: [] };
+    const wantedLeaves = flattenLeafQuestions(questions);
+    if (!wantedLeaves.length) return { filled: 0, total: 0, failed: [] };
+
+    const allPairs = getQuestionCardPairs(list.length ? list : questions);
+    const cardById = new Map();
+    allPairs.forEach(({ q, card }) => { if (q && card) cardById.set(String(q.id), card); });
 
     let filled = 0;
     const failed = [];
-    for (const q of questions) {
-        const card = items.find(c => c.dataset && Number(c.dataset.questionId) === Number(q.id))
-            || items[list.findIndex(x => Number(x.id) === Number(q.id))];
+    for (const q of wantedLeaves) {
+        const card = cardById.get(String(q.id)) || null;
         if (!card) { failed.push(q.type + '#' + q.id + '（未找到题卡）'); continue; }
 
         const prompt = buildAIPrompt(q);
@@ -988,11 +1256,13 @@ async function fillByAI(questions) {
         const value = aiAnswerToValue(reply, q);
         if (value === null) { failed.push(q.type + '#' + q.id + '（答案解析失败）'); continue; }
 
-        const ok = applyAnswer(card, q.type, value);
+        const ok = (q.type === TYPE.DROP_PARA || q.type === TYPE.DROP_IMG)
+            ? await applyDropdownAnswer(card, value)
+            : (q.type === TYPE.MULTIPLE ? await applyMultipleAnswer(card, value) : applyAnswer(card, q.type, value));
         if (ok) { markAnswered(q, value, card); filled++; } else failed.push(q.type + '#' + q.id + '（写入失败）');
         await sleep(rnd(400, 900));   // 控制节奏，避免触发站点限流
     }
-    return { filled, total: questions.length, failed };
+    return { filled, total: wantedLeaves.length, failed };
 }
 
 // ============================================================================
@@ -1018,8 +1288,9 @@ async function clickPagination(dir) {
         if (dir === 'next' && isRight) target = b;
         if (dir === 'prev' && isLeft) target = b;
     }
-    // 兜底：最后一个按钮视为"下一页"
+    // 兜底：按位置取首/尾按钮
     if (!target && dir === 'next' && btns.length >= 2) target = btns[btns.length - 1];
+    if (!target && dir === 'prev' && btns.length >= 2) target = btns[0];
     if (!target) return false;
 
     // 站点自身用 disabled 表达"不可前进"（含 lock 未解锁）
@@ -1115,9 +1386,9 @@ function mergeAnswerItems(data) {
     const list = data.questionVOList || [];
     const items = data.questionAnswerItemVOList || [];
     const byId = new Map();
-    items.forEach(it => byId.set(Number(it.questionId), it));
+    items.forEach(it => byId.set(String(it.questionId), it));
     const apply = (q) => {
-        const n = byId.get(Number(q.id));
+        const n = byId.get(String(q.id));
         if (n) {
             q.doRecord = n.overWriteUserAnswer || n.userAnswer || '';
             q.answer = n.answer || '';
@@ -1137,6 +1408,12 @@ async function loadCurrentExercise() {
     if (!r || !r.contentId) return null;
     const resp = await apiGetExercise(r.contentId, r.contentType, r.bizId, null);
     if (!resp || resp.code !== 200 || !resp.data) {
+        // 601 = 非习题项（文本/图片/音频等阅读块），视为无题页直接跳过，不计入取题失败
+        if (resp && resp.code === 601) {
+            currentResp = { questionVOList: [], questionAnswerItemVOList: [], answerCount: 0 };
+            lastAnswerMap = new Map();
+            return currentResp;
+        }
         status('取题失败：' + (resp && resp.message ? resp.message : '未知错误'));
         return null;
     }
@@ -1154,11 +1431,52 @@ async function loadCurrentExercise() {
 // 判定某道题（含子题）是否已有作答。
 // 站点契约：createDoRecord 按题型给空初值 —— 裸串题型为 ''，多数题型为 []，
 // 主观题为 {answer:'',annex:[]}，角色扮演为 {roleId:'',answer:[]}。
-// 组合题需递归看子题。
+// 组合题需递归看所有子题（全部有作答才算整题已答）。
+function flattenLeafQuestions(list) {
+    const out = [];
+    const walk = (arr) => {
+        (arr || []).forEach(q => {
+            if (!q) return;
+            if (q.children && q.children.length) walk(q.children);
+            else out.push(q);
+        });
+    };
+    walk(list);
+    return out;
+}
+
+function getQuestionCardPairs(list) {
+    const items = getExerciseItems();
+    const pairs = [];
+    const collect = (q, card) => {
+        if (!q) return;
+        if (q.children && q.children.length) {
+            const childCards = card
+                ? $('.exercise-item', card).filter(c => c !== card && c.parentElement !== null)
+                : [];
+            const keyed = childCards.filter(c => c.dataset && c.dataset.childQuestionId !== undefined);
+            const pool = keyed.length ? keyed : childCards;
+            q.children.forEach((cq, ci) => {
+                const cc = pool.find(c => c.dataset && String(c.dataset.childQuestionId) === String(cq.id))
+                    || pool[ci] || null;
+                collect(cq, cc);
+            });
+            return;
+        }
+        pairs.push({ q, card });
+    };
+    (list || []).forEach((q, i) => {
+        if (!q) return;
+        const card = items.find(c => c.dataset && String(c.dataset.questionId) === String(q.id)) || items[i] || null;
+        collect(q, card);
+    });
+    return pairs;
+}
+
 function hasUserAnswer(q) {
     if (!q) return false;
     if (q.children && q.children.length) {
-        return q.children.some(hasUserAnswer);
+        return q.children.every(hasUserAnswer);
     }
     const type = q.type;
     const raw = (q.doRecord !== undefined && q.doRecord !== null && q.doRecord !== '')
@@ -1174,7 +1492,19 @@ function hasUserAnswer(q) {
         try { v = JSON.parse(s); } catch (e) { return true; }   // 非 JSON 的裸串视为已答
     }
     if (typeof v === 'string') return v.trim().length > 0;
-    if (Array.isArray(v)) return v.length > 0;
+    if (Array.isArray(v)) {
+        if (!v.length) return false;
+        // 填空/拖拽结构化数组 [{idx, answer}]：每项都需有非空 answer（避免 [{"idx":"1","answer":""}] 误判为已答）
+        if (v.some(x => x && typeof x === 'object' && 'answer' in x)) {
+            return v.every(x => {
+                if (!x || typeof x !== 'object') return false;
+                const a = x.answer;
+                if (Array.isArray(a)) return a.length > 0 && a.some(t => String(t == null ? '' : t).trim() !== '');
+                return a !== undefined && a !== null && String(a).trim() !== '';
+            });
+        }
+        return v.some(x => x !== undefined && x !== null && String(x).trim() !== '');
+    }
     if (typeof v === 'object') {
         // 主观题 {answer, annex} / 角色扮演 {roleId, answer}
         const ans = v.answer;
@@ -1191,36 +1521,35 @@ function hasUserAnswer(q) {
     return true;
 }
 
-// 用标准答案填充当前页面所有题卡
+// 用标准答案填充当前页面所有题卡（支持组合题递归子题）
 async function fillByAnswerMap() {
-    const items = getExerciseItems();
-    if (!items.length) return { filled: 0, total: 0 };
-    if (!lastAnswerMap.size) return { filled: 0, total: items.length };
-
     const list = (currentResp && currentResp.questionVOList) || [];
-    let filled = 0;
+    const pairs = getQuestionCardPairs(list);
+    if (!pairs.length) return { filled: 0, total: 0 };
+    if (!lastAnswerMap.size) return { filled: 0, total: pairs.length };
 
-    for (let i = 0; i < items.length; i++) {
-        const card = items[i];
-        const q = list[i] || list.find(x => Number(x.id) === Number(card.dataset.questionId));
-        if (!q) continue;
+    let filled = 0;
+    for (let i = 0; i < pairs.length; i++) {
+        const { q, card } = pairs[i];
+        if (!q || !card) continue;
 
         const type = q.type || detectType(card);
-        const ans = lastAnswerMap.get(Number(q.id));
+        const ans = lastAnswerMap.get(toSafeId(q.id));
         if (!ans || ans.answer === undefined || ans.answer === null || ans.answer === '') continue;
 
         // 填空类的答案是结构化数组，需要摊平；"答案多样"的主观填空返回 null 跳过
         const value = AI_FILL_TYPES.has(type) ? normalizeFillAnswer(ans.answer) : decodeAnswer(ans.answer, type);
         if (value === null || value === undefined) continue;
 
-        const ok = applyAnswer(card, type, value);
+        const ok = (type === TYPE.DROP_PARA || type === TYPE.DROP_IMG)
+            ? await applyDropdownAnswer(card, value)
+            : (type === TYPE.MULTIPLE ? await applyMultipleAnswer(card, value) : applyAnswer(card, type, value));
         if (ok) { markAnswered(q, value, card); filled++; }
         await sleep(rnd(120, 260));
     }
-    return { filled, total: items.length };
+    return { filled, total: pairs.length };
 }
 
-// 按题型把答案写入 DOM
 // 取出卡片内各选项对应的"提交值"。
 // 关键证据（src-DqZ23PK2.js，SingleChoiceCourseDone / 判断分支）：
 //   <RadioGroup value={doRecord}>
@@ -1243,22 +1572,33 @@ function getOptionValues(card) {
 
 // 把答案值解析为"要点击的选项下标"列表。
 // 兼容三种形态：站点 idx 值、字母 A/B、纯下标。
-function resolveOptionIndexes(card, value) {
-    const opts = getOptions(card);
+function resolveOptionIndexes(card, value, explicitOpts) {
+    const opts = explicitOpts && explicitOpts.length ? explicitOpts : getOptions(card);
     if (!opts.length) return [];
-    const values = getOptionValues(card);
-    const raws = Array.isArray(value) ? value : [value];
+    const values = opts.map((o, i) => {
+        const input = $1('input', o);
+        if (input && input.value !== undefined && input.value !== '') return String(input.value);
+        const radio = $1('[value]', o);
+        if (radio && radio.getAttribute('value') !== null) return String(radio.getAttribute('value'));
+        return null;
+    });
+    const hasRealValues = values.some(v => v !== null);
+    const rawList = Array.isArray(value) ? value
+        : (typeof value === 'string' && !values.includes(value.trim()) && /[,，\s;；]/.test(value.trim())
+            ? value.trim().split(/[,，\s;；]+/).filter(Boolean)
+            : [value]);
+    const raws = rawList;
     const out = [];
     for (const raw of raws) {
         if (raw === undefined || raw === null) continue;
         const s = String(raw).trim();
         if (!s) continue;
-        // 1) 直接匹配 DOM 上的提交值（最可靠）
-        let idx = values.indexOf(s);
-        // 2) 数字形态：先当 idx 值匹配，再当 0-based 下标
+        // 1) 直接匹配 DOM 上的真实提交值（无真实 value 时跳过，避免把合成下标与判断题 0/1 混淆）
+        let idx = hasRealValues ? values.indexOf(s) : -1;
+        // 2) 数字形态：先当真实 idx 值匹配，再当 0-based 下标
         if (idx < 0 && /^\d+$/.test(s)) {
             const n = Number(s);
-            idx = values.indexOf(String(n));
+            if (hasRealValues) idx = values.indexOf(String(n));
             if (idx < 0 && n >= 0 && n < opts.length) idx = n;
         }
         // 3) 字母形态：转 0-based 下标（仅当答案确实用字母表示时）
@@ -1266,10 +1606,10 @@ function resolveOptionIndexes(card, value) {
             const n = s.toUpperCase().charCodeAt(0) - 65;
             if (n >= 0 && n < opts.length) idx = n;
         }
-        // 4) 布尔/中文形态（判断题）
+        // 4) 布尔/中文/T-F 形态（判断题）
         if (idx < 0) {
-            if (/^(true|对|正确|1)$/i.test(s)) idx = values.indexOf('1') >= 0 ? values.indexOf('1') : 0;
-            else if (/^(false|错|错误|0)$/i.test(s)) idx = values.indexOf('0') >= 0 ? values.indexOf('0') : 1;
+            if (/^(true|t|对|正确|1)$/i.test(s)) idx = values.indexOf('1') >= 0 ? values.indexOf('1') : 0;
+            else if (/^(false|f|错|错误|0)$/i.test(s)) idx = values.indexOf('0') >= 0 ? values.indexOf('0') : 1;
         }
         if (idx >= 0 && idx < opts.length && out.indexOf(idx) < 0) out.push(idx);
     }
@@ -1337,12 +1677,13 @@ function normalizeDragPairs(type, value) {
     v.forEach(entry => {
         if (!entry || entry.idx === undefined) return;
         const zone = String(entry.idx);
+        const rawAns = entry.answer !== undefined ? entry.answer : entry.standardAnswer;
         if (type === TYPE.DRAG_FILL) {
             // 扁平：answer 是单项字符串
-            const it = Array.isArray(entry.answer) ? entry.answer[0] : entry.answer;
+            const it = Array.isArray(rawAns) ? rawAns[0] : rawAns;
             if (it !== undefined && it !== null && it !== '') out.push({ zone, item: String(it) });
         } else {
-            const arr = Array.isArray(entry.answer) ? entry.answer : [entry.answer];
+            const arr = Array.isArray(rawAns) ? rawAns : [rawAns];
             arr.forEach(it => {
                 if (it !== undefined && it !== null && it !== '') out.push({ zone, item: String(it) });
             });
@@ -1380,12 +1721,13 @@ function findDragSource(card, itemIdx) {
     return null;
 }
 
-// 从当前题目数据里取 extension（可能为 JSON 字符串）
+// 从当前题目数据里取 extension（可能为 JSON 字符串；兼容组合题子题）
 function getCardExtension(card) {
     const list = (currentResp && currentResp.questionVOList) || [];
-    const id = card && card.dataset ? card.dataset.questionId : null;
-    const q = (id && list.find(x => Number(x.id) === Number(id))) ||
-        list[getExerciseItems().indexOf(card)];
+    const id = card && card.dataset ? (card.dataset.childQuestionId || card.dataset.questionId) : null;
+    const leaves = flattenLeafQuestions(list);
+    const q = (id && (leaves.find(x => String(x.id) === String(id)) || list.find(x => String(x.id) === String(id))))
+        || list[getExerciseItems().indexOf(card)];
     if (!q) return null;
     let ext = q.extension;
     if (typeof ext === 'string') { try { ext = JSON.parse(ext); } catch (e) { return null; } }
@@ -1437,6 +1779,159 @@ function fireDragEvent(el, type, dt) {
     return true;
 }
 
+// 把多行判断题（judge_advanced）拆成「每行的选项数组」Array<Element[]>
+// 注意：不能用 $('.ant-radio-wrapper, input[type="radio"]').length === 2，因为 wrapper 内含 input 会算出 4
+function findJudgeRowOptionGroups(card) {
+    const rowOpts = (el) => {
+        const w = $('.ant-radio-wrapper', el);
+        if (w.length) return w;
+        const r = $('input[type="radio"]', el);
+        if (r.length) return r;
+        const o = $('.option-line', el);
+        if (o.length) return o;
+        return $('label', el);
+    };
+    const fromContainers = (containers) => containers.map(rowOpts).filter(opts => opts.length >= 2);
+
+    // 1) 显式行容器类名
+    let g = fromContainers($('.judge-option-item, .judge-topic-item', card));
+    if (g.length) return g;
+    // 2) 每行一个 .ant-radio-group
+    g = fromContainers($('.ant-radio-group', card));
+    if (g.length) return g;
+    // 3) 表格行 tr
+    g = fromContainers($('tbody tr, tr', card));
+    if (g.length) return g;
+    // 4) 按 input[type="radio"] 的 name 属性分组
+    const radios = $('input[type="radio"]', card);
+    const byName = new Map();
+    radios.forEach(inp => {
+        const name = inp.name || (inp.getAttribute && inp.getAttribute('name')) || '';
+        if (!name) return;
+        if (!byName.has(name)) byName.set(name, []);
+        const wrap = (inp.closest && (inp.closest('.ant-radio-wrapper') || inp.closest('label'))) || inp;
+        byName.get(name).push(wrap);
+    });
+    g = Array.from(byName.values()).filter(opts => opts.length >= 2);
+    if (g.length) return g;
+    // 5) 含 judge 类名且恰好包含 2 个选项（wrapper 与 input 分开计数）
+    const judgeEls = $('[class*="judge"]', card).filter(el => rowOpts(el).length === 2);
+    if (judgeEls.length) return judgeEls.map(rowOpts);
+    // 6) 无任何行容器但存在偶数个 .ant-radio-wrapper / input[type="radio"]（两两成行 T/F）
+    const flat = $('.ant-radio-wrapper', card).length ? $('.ant-radio-wrapper', card) : radios;
+    if (flat.length >= 2 && flat.length % 2 === 0) {
+        const chunks = [];
+        for (let i = 0; i < flat.length; i += 2) chunks.push([flat[i], flat[i + 1]]);
+        return chunks;
+    }
+    return [];
+}
+
+function findVisibleDropdownOptions() {
+    const visible = $('.ant-select-dropdown')
+        .filter(d => !d.classList || !d.classList.contains('ant-select-dropdown-hidden'))
+        .filter(d => !d.style || d.style.display !== 'none');
+    for (let i = visible.length - 1; i >= 0; i--) {
+        const opts = $('.ant-select-item-option', visible[i]);
+        if (opts.length) return opts;
+    }
+    return $('.ant-select-item-option');
+}
+
+function resolveDropdownOption(opts, entry, card) {
+    if (!opts.length || entry === undefined || entry === null) return null;
+    const raw = (typeof entry === 'object')
+        ? (entry.answer !== undefined ? entry.answer
+            : (entry.standardAnswer !== undefined ? entry.standardAnswer : entry.val))
+        : entry;
+    if (raw === undefined || raw === null) return null;
+    const s = String(raw).trim();
+    if (!s) return null;
+    // 1) 按文本精确匹配（或通过 extension idx 映射文本）
+    const ext = getCardExtension(card);
+    let wantText = s;
+    const extOpts = ext && Array.isArray(ext.option) ? ext.option : (Array.isArray(ext) ? ext : []);
+    const byIdx = extOpts.find(o => o && String(o.idx) === s);
+    if (byIdx && byIdx.val) wantText = htmlToText(byIdx.val);
+    const byText = opts.find(o => (o.textContent || '').trim().toLowerCase() === wantText.toLowerCase());
+    if (byText) return byText;
+    // 2) 按 title / data-idx 匹配
+    const byAttr = opts.find(o => (o.getAttribute && (o.getAttribute('title') === wantText || o.getAttribute('data-idx') === s)));
+    if (byAttr) return byAttr;
+    // 3) 仅在纯数字且在范围内时按 1-based 下标匹配（不再 NaN 静默退回第 0 项）
+    if (/^\d+$/.test(s)) {
+        const n = Number(s);
+        if (n >= 1 && n <= opts.length) return opts[n - 1];
+    }
+    // 4) 字母 A-Z 匹配（如 "B" -> 第 2 项）
+    if (/^[A-Za-z]$/.test(s)) {
+        const n = s.toUpperCase().charCodeAt(0) - 65;
+        if (n >= 0 && n < opts.length) return opts[n];
+    }
+    return null;
+}
+
+async function applyDropdownAnswer(card, value) {
+    try {
+        const selects = $('.ant-select', card);
+        if (!selects.length) return false;
+        const arr = Array.isArray(value) ? value : [value];
+        let any = false;
+        for (let i = 0; i < selects.length; i++) {
+            if (arr[i] === undefined || arr[i] === null) continue;
+            clickSeq(selects[i]);
+            await sleep(120);
+            const opt = resolveDropdownOption(findVisibleDropdownOptions(), arr[i], card);
+            if (opt) { clickSeq(opt); any = true; await sleep(80); }
+        }
+        return any;
+    } catch (e) {
+        log('下拉作答失败', e);
+        return false;
+    }
+}
+
+// 多选题异步逐项点击：Ant Design Vue 的 CheckboxGroup 在同一 tick 内连续点击多个选项时，
+// 每次 onChange 会读到尚未刷新的旧 modelValue，导致只有最后一个选项生效（如只勾上 L）。
+async function applyMultipleAnswer(card, value) {
+    try {
+        const opts = getOptions(card);
+        const idxs = resolveOptionIndexes(card, value, opts);
+        if (!opts.length || !idxs.length) return false;
+        let any = false;
+        for (let i = 0; i < opts.length; i++) {
+            const opt = opts[i];
+            const shouldCheck = idxs.indexOf(i) >= 0;
+            const inp = opt.tagName === 'INPUT' ? opt : $1('input', opt);
+            if (inp) {
+                if (inp.disabled) continue;
+                const isChecked = Boolean(
+                    inp.checked
+                    || (opt.classList && opt.classList.contains('ant-checkbox-wrapper-checked'))
+                    || $1('.ant-checkbox-checked', opt)
+                );
+                if (isChecked !== shouldCheck) {
+                    if (selectOption(opt)) {
+                        any = true;
+                        await sleep(70); // 等待 Vue 刷新 CheckboxGroup 的 v-model
+                    }
+                } else if (shouldCheck) {
+                    any = true;
+                }
+            } else if (shouldCheck) {
+                if (selectOption(opt)) {
+                    any = true;
+                    await sleep(70);
+                }
+            }
+        }
+        return any;
+    } catch (e) {
+        log('多选作答失败', e);
+        return false;
+    }
+}
+
 // 按题型把答案写入 DOM
 function applyAnswer(card, type, value) {
     try {
@@ -1448,27 +1943,43 @@ function applyAnswer(card, type, value) {
                 return selectOption(getOptions(card)[idxs[0]]);
             }
             case TYPE.JUDGE_HIGH: {
-                // 多小题判断：doRecord 是数组（每子题一个答案），不是裸标量
+                // 多小题判断：doRecord 是数组（每子题一个答案，或对象 {idx, answer/standardAnswer/val}）
                 const arr = Array.isArray(value) ? value : [value];
-                const rows = $('.judge-option-item', card);
-                if (!rows.length) return false;
+                const groups = findJudgeRowOptionGroups(card);
+                log('judge_advanced 填充', { groupCount: groups.length, arrLen: arr.length, sample: arr[0] });
+                if (!groups.length) return false;
                 let any = false;
-                rows.forEach((row, i) => {
-                    if (arr[i] === undefined) return;
-                    // 【登录态实测修正】.option-line 线上不存在，优先 antd 选项容器
-                    const opts = $('.ant-radio-wrapper', row).length ? $('.ant-radio-wrapper', row)
-                        : ($('.option-line', row).length ? $('.option-line', row) : $('label', row));
-                    const idxs = resolveOptionIndexes(row, arr[i]);
+                groups.forEach((opts, i) => {
+                    const entry = arr[i];
+                    if (entry === undefined || entry === null) return;
+                    const rawVal = (typeof entry === 'object')
+                        ? (entry.answer !== undefined ? entry.answer
+                            : (entry.standardAnswer !== undefined ? entry.standardAnswer : entry.val))
+                        : entry;
+                    const idxs = resolveOptionIndexes(card, rawVal, opts);
                     if (idxs.length && opts[idxs[0]]) { selectOption(opts[idxs[0]]); any = true; }
                 });
                 return any;
             }
             case TYPE.MULTIPLE: {
-                const idxs = resolveOptionIndexes(card, value);
-                if (!idxs.length) return false;
                 const opts = getOptions(card);
+                const idxs = resolveOptionIndexes(card, value, opts);
+                if (!opts.length || !idxs.length) return false;
                 let any = false;
-                for (const i of idxs) { if (selectOption(opts[i])) any = true; }
+                opts.forEach((opt, i) => {
+                    const shouldCheck = idxs.indexOf(i) >= 0;
+                    const inp = $1('input', opt);
+                    if (inp) {
+                        if (inp.disabled) return;
+                        if (Boolean(inp.checked) !== shouldCheck) {
+                            if (selectOption(opt)) any = true;
+                        } else if (shouldCheck) {
+                            any = true;
+                        }
+                    } else if (shouldCheck) {
+                        if (selectOption(opt)) any = true;
+                    }
+                });
                 return any;
             }
             case TYPE.FILL:
@@ -1481,26 +1992,38 @@ function applyAnswer(card, type, value) {
                     const inputs = $('input[type="text"], input:not([type])', card);
                     if (!inputs.length) return false;
                     const arr = Array.isArray(value) ? value : [value];
-                    inputs.forEach((inp, i) => { if (arr[i] !== undefined) fillInput(inp, String(arr[i])); });
-                    return true;
+                    let written = 0;
+                    inputs.forEach((inp, i) => {
+                        if (arr[i] !== undefined && arr[i] !== null && String(arr[i]).trim() !== '') {
+                            if (fillInput(inp, String(arr[i]))) written++;
+                        }
+                    });
+                    return written > 0;
                 }
                 const arr = Array.isArray(value) ? value
-                    : (value && typeof value === 'object' ? Object.values(value) : String(value).split('|'));
-                blanks.forEach((b, i) => { if (arr[i] !== undefined) fillEditable(b, String(arr[i])); });
-                return true;
+                    : (value && typeof value === 'object' ? Object.values(value)
+                        : (blanks.length > 1 ? String(value).split('|') : [String(value)]));
+                let written = 0;
+                blanks.forEach((b, i) => {
+                    if (arr[i] !== undefined && arr[i] !== null && String(arr[i]).trim() !== '') {
+                        if (fillEditable(b, String(arr[i]))) written++;
+                    }
+                });
+                return written > 0;
             }
             case TYPE.DROP_PARA:
             case TYPE.DROP_IMG: {
                 const selects = $('.ant-select', card);
                 if (!selects.length) return false;
                 const arr = Array.isArray(value) ? value : [value];
+                let any = false;
                 selects.forEach((sel, i) => {
-                    if (arr[i] === undefined) return;
+                    if (arr[i] === undefined || arr[i] === null) return;
                     clickSeq(sel);
-                    const opt = $('.ant-select-item-option')[Number(arr[i]) - 1] || $('.ant-select-item-option')[0];
-                    if (opt) clickSeq(opt);
+                    const opt = resolveDropdownOption(findVisibleDropdownOptions(), arr[i], card);
+                    if (opt) { clickSeq(opt); any = true; }
                 });
-                return true;
+                return any;
             }
             case TYPE.WRITING:
             case TYPE.TRANSLATE:
@@ -1535,22 +2058,32 @@ function applyAnswer(card, type, value) {
     }
 }
 
-// 点击提交按钮（antd a-button，文案 Submit）
+// 点击提交按钮（antd a-button，文案 Submit；限定在当前可见预览区内）
 function findSubmitButton() {
-    const btns = $('button.ant-btn, button', $1(SEL.exercisePreview) || document);
+    const scope = getActivePreviewRoot();
+    const btns = $('button.ant-btn, button', scope);
+    let fallback = null;
     for (const b of btns) {
         const t = (b.textContent || '').trim();
-        if (/^Submit$/i.test(t) || /^提交$/.test(t)) return b;
+        if (/^Submit$/i.test(t) || /^提交$/.test(t)) {
+            if (isElementVisible(b)) return b;
+            if (!fallback) fallback = b;
+        }
     }
-    return null;
+    return fallback;
 }
 function findRetryButton() {
-    const btns = $('button.ant-btn, button', $1(SEL.exercisePreview) || document);
+    const scope = getActivePreviewRoot();
+    const btns = $('button.ant-btn, button', scope);
+    let fallback = null;
     for (const b of btns) {
         const t = (b.textContent || '').trim();
-        if (/^Retry$/i.test(t) || /^重做$/.test(t)) return b;
+        if (/^Retry$/i.test(t) || /^重做$/.test(t)) {
+            if (isElementVisible(b)) return b;
+            if (!fallback) fallback = b;
+        }
     }
-    return null;
+    return fallback;
 }
 
 // 提交：优先走页面真实按钮（保证站点状态机同步），失败则回退到直接调接口
@@ -1567,15 +2100,16 @@ async function submitAnswers() {
     const qs = currentResp.questionVOList || [];
     if (!qs.length) return false;
     const map = new Map();
-    // 优先取 questionVOList 上的 doRecord（包含刚刚填充的作答），再退回 answerItem。
+    // 优先取叶子题的 doRecord（包含刚刚填充的作答，含组合题子题），再退回 answerItem。
     // 顺序不能反 —— 否则刚填的内容会被服务端的旧值盖掉。
-    (currentResp.questionVOList || []).forEach(q => {
-        const id = Number(q.id);
+    flattenLeafQuestions(qs).forEach(q => {
+        const id = toSafeId(q.id);
+        if (id === null) return;
         if (q.doRecord !== undefined && q.doRecord !== null && q.doRecord !== '') {
             map.set(id, q.doRecord);
             return;
         }
-        const it = (currentResp.questionAnswerItemVOList || []).find(x => Number(x.questionId) === id);
+        const it = (currentResp.questionAnswerItemVOList || []).find(x => String(x.questionId) === String(id));
         if (it) map.set(id, it.overWriteUserAnswer || it.userAnswer || it.answer || '');
     });
     const questionItemList = flattenForSubmit(qs, map);
@@ -1599,7 +2133,8 @@ function flattenForSubmit(list, answerMap) {
             out.push(...flattenForSubmit(q.children, answerMap));
             return;
         }
-        out.push({ questionId: Number(q.id), userAnswer: answerMap.get(Number(q.id)) || '' });
+        const qid = toSafeId(q.id);
+        out.push({ questionId: qid, userAnswer: answerMap.get(qid) || '' });
     });
     return out;
 }
@@ -1623,9 +2158,63 @@ function flattenForSubmit(list, answerMap) {
 //
 // 【闭环要求】拿到答案后**必须再提交一次正确答案**，否则成绩仍是上一次的错误值。
 
+function buildDragPlaceholderRecord(card, type) {
+    const ext = getCardExtension(card);
+    const draggables = $('.drag-item[draggable="true"], .drag-item', card);
+    if (!draggables.length) return [];
+    const getItemIdx = (i) => {
+        const d = draggables[i];
+        if (d && d.dataset && d.dataset.idx !== undefined) return String(d.dataset.idx);
+        if (ext && Array.isArray(ext.dragged) && ext.dragged[i] && ext.dragged[i].idx !== undefined) {
+            return String(ext.dragged[i].idx);
+        }
+        return String(i);
+    };
+    if (type === TYPE.DRAG_FILL) {
+        const targets = $('.blank-placeholder[data-blank-id], .inline-answer[data-blank-id]', card);
+        const out = [];
+        for (let i = 0; i < targets.length && i < draggables.length; i++) {
+            const zIdx = targets[i].getAttribute ? (targets[i].getAttribute('data-blank-id') || String(i)) : String(i);
+            const iIdx = getItemIdx(i);
+            simulateDragDrop(draggables[i], targets[i], iIdx);
+            out.push({ idx: zIdx, answer: iIdx });
+        }
+        return out;
+    }
+    const zones = $('.drop-zone-item-wrapper', card);
+    const out = [];
+    for (let i = 0; i < zones.length; i++) {
+        const di = i < draggables.length ? i : (draggables.length - 1);
+        const z = zones[i];
+        const zIdx = (z.dataset && (z.dataset.idx !== undefined ? String(z.dataset.idx)
+            : (z.dataset.dropZoneIdx !== undefined ? String(z.dataset.dropZoneIdx) : null)))
+            || (ext && Array.isArray(ext.drag) && ext.drag[i] && ext.drag[i].idx !== undefined ? String(ext.drag[i].idx) : String(i));
+        const iIdx = getItemIdx(di);
+        simulateDragDrop(draggables[di], z, iIdx);
+        out.push({ idx: zIdx, answer: [iIdx] });
+    }
+    return out;
+}
+
 // 给未作答的题填一个"占位答案"，使站点的前端硬门禁（请完成所有习题后再提交）得以通过
 function fillPlaceholder(card, type) {
     try {
+        if (type === TYPE.JUDGE_HIGH) {
+            const groups = findJudgeRowOptionGroups(card);
+            if (!groups.length) {
+                log('judge_advanced 未找到行选项组', {
+                    radios: $('input[type="radio"]', card).length,
+                    wrappers: $('.ant-radio-wrapper', card).length,
+                    trs: $('tr', card).length
+                });
+                return false;
+            }
+            let any = false;
+            groups.forEach(opts => {
+                if (opts.length && selectOption(opts[0])) any = true;
+            });
+            return any;
+        }
         if (type === TYPE.SINGLE || type === TYPE.MULTIPLE || type === TYPE.JUDGE) {
             const opts = getOptions(card);
             if (!opts.length) return false;
@@ -1640,11 +2229,16 @@ function fillPlaceholder(card, type) {
             return false;
         }
         if (AI_ESSAY_TYPES.has(type)) {
-            const ta = $1('textarea', card) || $1('[contenteditable="true"]', card);
-            if (ta) { fillInput(ta, 'a'); return true; }
+            const ta = $1('textarea', card);
+            if (ta) return fillInput(ta, 'a');
+            const ce = $1('[contenteditable="true"]', card);
+            if (ce) return fillEditable(ce, 'a');
             return false;
         }
-        return false;   // 其余题型（拖拽等）无法用占位通过，交由调用方跳过
+        if (type === TYPE.DRAG_ONE || type === TYPE.DRAG_MANY || type === TYPE.DRAG_FILL) {
+            return buildDragPlaceholderRecord(card, type).length > 0;
+        }
+        return false;   // 其余未适配题型交由调用方跳过
     } catch (e) {
         return false;
     }
@@ -1658,14 +2252,67 @@ function fillPlaceholder(card, type) {
 // 随后提交的仍是上一轮的旧答案 —— 表现为「拿到了服务端标准答案却拿不到分」。
 // 必须先点 Retry 回到作答态。
 async function ensureEditableState() {
-    if ($1('.zty-exercise-item-fill-blank-do, .ant-radio-wrapper, .option-content, .drag-drop-container')) {
-        return true;                       // 已有可写作答元素
-    }
+    const hasEditable = () => {
+        const scope = getActivePreviewRoot();
+        if ($1('.zty-exercise-item-fill-blank-do, .drag-drop-container, [contenteditable="true"]', scope)) return true;
+        if ($('.ant-select', scope).some(s => !s.classList || !s.classList.contains('ant-select-disabled'))) return true;
+        const textControls = $('textarea, input[type="text"], input:not([type])', scope);
+        if (textControls.some(el => !el.disabled)) return true;
+        const inputs = $('.ant-radio-wrapper input, .ant-checkbox-wrapper input, .option-content input', scope);
+        if (inputs.length) return inputs.some(inp => !inp.disabled);
+        return !!$1('.ant-radio-wrapper, .option-content', scope);
+    };
+    // 若页面正显示 Retry 按钮且无 Submit 按钮，说明处于查看态（antd 禁用态单选仍带 .ant-radio-wrapper）
     const retry = findRetryButton();
-    if (!retry || retry.disabled) return false;
+    const submit = findSubmitButton();
+    if (hasEditable() && !(retry && !retry.disabled && !submit)) {
+        return true;                       // 已有可写作答元素且非查看态
+    }
+    if (!retry || retry.disabled) return hasEditable();
     clickSeq(retry);
     await sleep(rnd(1500, 2600));
-    return !!$1('.zty-exercise-item-fill-blank-do, .ant-radio-wrapper, .option-content, .drag-drop-container');
+    return hasEditable();
+}
+
+function fillRemainingPlaceholders(qs, force) {
+    const pairs = getQuestionCardPairs(qs);
+    if (!pairs.length) return false;
+    pairs.forEach(({ q, card }) => {
+        if ((!force && hasUserAnswer(q)) || !card) return;
+        const t = q.type || detectType(card);
+        if (t === TYPE.DRAG_ONE || t === TYPE.DRAG_MANY || t === TYPE.DRAG_FILL) {
+            const rec = buildDragPlaceholderRecord(card, t);
+            if (rec.length) markAnswered(q, rec, card);
+            return;
+        }
+        if (fillPlaceholder(card, t)) {
+            if (t === TYPE.JUDGE_HIGH) {
+                const groups = findJudgeRowOptionGroups(card);
+                const ext = parseExtension(q);
+                const firstExtIdx = ext && Array.isArray(ext.option) && ext.option[0] && ext.option[0].idx;
+                markAnswered(q, groups.map(opts => {
+                    const inp = opts[0] && $1('input', opts[0]);
+                    if (inp && inp.value) return String(inp.value);
+                    return firstExtIdx ? String(firstExtIdx) : 'T';
+                }), card);
+            } else if (t === TYPE.MULTIPLE) {
+                markAnswered(q, [getOptionValues(card)[0] || '0'], card);
+            } else if (t === TYPE.SINGLE || t === TYPE.JUDGE) {
+                const vals = getOptionValues(card);
+                markAnswered(q, vals[0] || 'a', card);
+            } else if (AI_ESSAY_TYPES.has(t)) {
+                markAnswered(q, { answer: 'a', annex: [] }, card);
+            } else if (AI_FILL_TYPES.has(t)) {
+                const blanks = $('.zty-exercise-item-fill-blank-do', card);
+                const inputs = blanks.length ? blanks : $('input[type="text"], input:not([type])', card);
+                const cnt = Math.max(1, inputs.length);
+                markAnswered(q, cnt > 1 ? Array(cnt).fill('a') : 'a', card);
+            } else {
+                markAnswered(q, 'a', card);
+            }
+        }
+    });
+    return true;
 }
 
 // 循环：填占位 → 提交 → 重新取题 → 直到服务端下发答案 → 填正确答案 → 再提交一次
@@ -1677,7 +2324,8 @@ async function retryUntilAnswer(route, questions, threshold) {
     // 若有，试错再多次也拿不到答案，只是白烧提交次数（还可能触发限流）——直接放弃。
     {
         const pre = buildAnswerMap(currentResp);
-        const kinds = questions.map(q => gradedKindOf(pre.get(Number(q.id))));
+        const initLeaves = flattenLeafQuestions((currentResp && currentResp.questionVOList) || questions);
+        const kinds = initLeaves.map(q => gradedKindOf(pre.get(toSafeId(q.id))));
         if (kinds.length && kinds.every(k => k === 'subjective')) {
             status('这些题服务端不自动判分（answerStatus = -1），试错无法取得答案，跳过轮询');
             return false;
@@ -1685,33 +2333,36 @@ async function retryUntilAnswer(route, questions, threshold) {
     }
 
     for (let calls = 0; calls < maxCalls; calls++) {
+        // 每轮从最新 currentResp 重算题目列表，避免 loadCurrentExercise 替换后引用过期对象
+        const curQs = (currentResp && currentResp.questionVOList) || questions;
+        const leafQs = flattenLeafQuestions(curQs);
         const map = buildAnswerMap(currentResp);
 
-        // 【关键】missing 只能统计「本来就该下发答案」的题 —— 即客观题。
-        //
-        // 主观题（问答/写作/翻译/答案多样的填空）服务端**永不下发** answer
-        // （answerStatus 恒为 -1）。若把它们也算进 missing，那么本节只要含一道
-        // 主观题，`missing` 就永远非空 ——「答案已齐」分支永不进入，
-        // 客观题已经拿到的官方答案也就永远不回填，循环空转到 maxCalls 后返回 false。
-        // 实测（同节 1 客观 + 1 主观）：取题 7 次、提交 6 次、24.6 秒、返回 false；
-        // 而全客观的对照只需要 2 次提交、7 秒、返回 true。
         const expectAnswer = (q) => {
-            const a = map.get(Number(q.id));
-            if (gradedKindOf(a) === 'subjective') return false;   // 行为证据优先
-            if (!a && isSubjective(q)) return false;              // 尚无返回，按标签判断
+            const a = map.get(toSafeId(q.id));
+            if (a && Number(a.status) === 1) return false;        // 已答对，无需再等答案
+            const kind = gradedKindOf(a);
+            if (kind === 'subjective') return false;              // 行为证据优先
+            if (kind === null && isSubjective(q)) return false;   // 尚无判分证据，按标签判断
+            if (a && a.answer && AI_FILL_TYPES.has(q.type) && normalizeFillAnswer(a.answer) === null) {
+                return false;                                     // 已下发 "Answers will vary." 等非标准答案，不再空等
+            }
             return true;
         };
 
-        // "答案可用"= 有答案，且填空题的答案能真正摊平成每空一项。
-        // 注意：主观填空可能下发 "Answers will vary."，非空但无法作答，
-        // 只看非空会误判为"已齐"从而卡住。
+        const expected = leafQs.filter(expectAnswer);
+        if (!expected.length) {
+            status('本节无可期望的标准答案，跳过轮询');
+            return false;
+        }
+
         const usable = (q) => {
-            const a = map.get(Number(q.id));
+            const a = map.get(toSafeId(q.id));
             if (!a || !a.answer) return false;
             if (AI_FILL_TYPES.has(q.type)) return normalizeFillAnswer(a.answer) !== null;
             return true;
         };
-        const missing = questions.filter(q => expectAnswer(q) && !usable(q));
+        const missing = expected.filter(q => !usable(q));
 
         if (!missing.length) {
             // 答案已齐 → 先回到作答态（查看态下无法写入），再填入并提交
@@ -1722,29 +2373,42 @@ async function retryUntilAnswer(route, questions, threshold) {
             const r = await fillByAnswerMap();
             log('试错取得答案，回填', r);
             if (!r.filled) return false;
+            // 若混合节里还有未答的可填主观题（如未开 AI），补齐占位以免被空提交门禁拦下
+            const latestQs = (currentResp && currentResp.questionVOList) || questions;
+            fillRemainingPlaceholders(latestQs);
             await sleep(rnd(400, 800));
-            if (questions.filter(q => !hasUserAnswer(q)).length) return false;
-            await submitAnswers();
-            return true;
+            if (flattenLeafQuestions(latestQs).filter(q => !hasUserAnswer(q)).length) return false;
+            return await submitAnswers();
         }
 
-        // 尚未下发答案 → 只为**真正没作答的**题补占位，然后提交以累计作答次数。
-        //
-        // 【关键】不能对已有作答的题填占位：AI 可能已经答对，占位会把它盖掉。
-        // 只补空位，其余保持原样，这样每轮提交都保住当前最好结果。
-        // 注意：AI 已填满时没有空位可补，但**仍然要提交**才能累计次数，
-        // 因此这里不能用"是否补了占位"作为继续条件。
-        const items = getExerciseItems();
-        questions.forEach((q, i) => {
-            if (hasUserAnswer(q)) return;                    // 已作答（含 AI 刚填的）→ 不动
-            const card = items.find(c => c.dataset && Number(c.dataset.questionId) === Number(q.id)) || items[i];
-            if (card && fillPlaceholder(card, q.type)) markAnswered(q, 'a', card);
-        });
-        if (!items.length) return false;
-        if (questions.some(q => !hasUserAnswer(q))) return false;   // 仍有无法写入的题
+        // 若当前处于查看态（显示 Retry 且无 Submit），先点 Retry 回到作答态再填占位，
+        // 避免先发一次必然被服务端拒绝的 apiSubmitAnswer 导致“服务器错误提交失败”
+        const inViewState = !!findRetryButton() && !findSubmitButton();
+        if (inViewState) {
+            if (!(await ensureEditableState())) {
+                log('试错前无法进入作答态，停止轮询');
+                return false;
+            }
+            if (!fillRemainingPlaceholders((currentResp && currentResp.questionVOList) || curQs, true)) return false;
+        } else {
+            if (!fillRemainingPlaceholders(curQs)) return false;
+        }
+        const stillEmpty = leafQs.filter(q => !hasUserAnswer(q));
+        if (stillEmpty.length) {
+            log('试错占位未填满，停止轮询', stillEmpty.map(q => ({ id: q.id, type: q.type })));
+            return false;
+        }
 
         await sleep(rnd(600, 1200));                          // 节流：站点无退避，必须自控节奏
-        const ok = await submitAnswers();
+        let ok = await submitAnswers();
+        if (!ok && !inViewState && findRetryButton()) {
+            log('直接提交失败，尝试点 Retry 后再试错提交');
+            if (await ensureEditableState()) {
+                fillRemainingPlaceholders((currentResp && currentResp.questionVOList) || curQs, true);
+                await sleep(rnd(400, 800));
+                ok = await submitAnswers();
+            }
+        }
         if (!ok) return false;
         status('试错取答案 第 ' + (calls + 1) + '/' + maxCalls + ' 次（服务端在答错 ' + threshold + ' 次后下发答案）');
 
@@ -1961,6 +2625,18 @@ function formatScore(d) {
 // 所以要先按 catalog 的进度找到「未完成的叶子」，再取它的内容列表逐个处理。
 
 const AUTO_RUN_KEY = 'tsh_auto_run';
+const IGNORE_PROGRESS_KEY = 'tsh_ignore_progress';
+
+function getIgnoreProgress() {
+    try {
+        const s = localStorage.getItem(IGNORE_PROGRESS_KEY);
+        return s === null ? true : s === '1';
+    } catch (e) { return true; }
+}
+
+function setIgnoreProgress(v) {
+    try { localStorage.setItem(IGNORE_PROGRESS_KEY, v ? '1' : '0'); } catch (e) {}
+}
 
 function getAutoRun() {
     try {
@@ -2042,54 +2718,109 @@ function fillCourseSelect(list) {
 }
 
 // 找到下一个待处理的内容项：返回 { catalogId, contentId }，全部完成则返回 null
-async function findNextTarget(courseId, doneSet) {
+// ignoreProgress=true 时无视目录 progress=100 过滤，仅按 doneSet 跳过本轮已处理项
+// anchor={ catalogId, contentId } 指定起始位置，只向后遍历，避免从中间启动时跳回开头
+async function findNextTarget(courseId, doneSet, ignoreProgress, anchor) {
     const cat = await api('/course/' + courseId + '/catalog/list/with/progress', {
         params: { user_id: 0, type: 0 }
     });
     if (!cat || cat.code !== 200) return { error: cat && cat.message ? cat.message : '目录获取失败' };
 
-    // 扁平化出「叶子节点」，保持目录顺序
+    // 扁平化出「叶子节点」，保持目录顺序；同时记录每个节点（含父节点）对应的首个叶子下标与末端叶子下标
     const leaves = [];
+    const nodeRange = new Map();
     const walk = (arr) => {
         (arr || []).forEach(n => {
+            if (!n) return;
+            const start = leaves.length;
             const kids = n.children || [];
             if (kids.length) walk(kids);
             else leaves.push(n);
+            const end = leaves.length;
+            if (end > start) {
+                if (n.id !== undefined && n.id !== null) nodeRange.set(String(n.id), { start, end });
+                if (n.catalogId !== undefined && n.catalogId !== null) nodeRange.set(String(n.catalogId), { start, end });
+            }
         });
     };
     walk(cat.data || []);
 
-    const undone = leaves.filter(n => {
-        const p = Number(n.progress);
-        return !Number.isFinite(p) || p < 100;      // 无进度字段也视为未完成
-    });
-    if (!undone.length) return null;                 // 全部完成
+    let ordered = leaves;
+    let anchorRangeEnd = -1;
+    const anchorCat = anchor && anchor.catalogId ? String(anchor.catalogId) : null;
+    const anchorContent = anchor && anchor.contentId ? String(anchor.contentId) : null;
+    if (anchorCat && nodeRange.has(anchorCat)) {
+        const rg = nodeRange.get(anchorCat);
+        ordered = leaves.slice(rg.start);
+        anchorRangeEnd = rg.end - rg.start;
+    } else if (anchorCat) {
+        log('未在目录树中找到起始 catalogId，改为全树按 contentId 定位', anchorCat);
+    }
 
-    // 逐个未完成目录找它的内容项，跳过已处理过的 contentId
-    for (const node of undone) {
+    const targets = ignoreProgress
+        ? ordered
+        : ordered.filter(n => {
+            const p = Number(n.progress);
+            return !Number.isFinite(p) || p < 100;      // 无进度字段也视为未完成
+        });
+    if (!targets.length) return null;                   // 无待处理目录
+
+    // 若指定了 anchorContent：在起始目录（含其子叶子）内跳过 anchorContent 及之前的项；
+    // 防止 URL 的 catalogId 是父节点（如 Unit 1）时误从该单元第一项开始。
+    let needPassContent = !!anchorContent;
+    const anchorLeafSet = new Set(
+        anchorRangeEnd > 0 ? ordered.slice(0, anchorRangeEnd).map(n => String(n.id)) : []
+    );
+
+    // 逐个目标目录找它的内容项，跳过已处理过的 contentId
+    for (let i = 0; i < targets.length; i++) {
+        const node = targets[i];
+        if (isRateLimited()) return { error: '触发限流冷却中' };
+        if (needPassContent && i > 0 && i % 10 === 0) {
+            status('正在定位当前节位置（已扫描 ' + i + '/' + targets.length + '）...');
+        }
+        // 一旦离开起始父节点的子树范围，不再因未命中 anchorContent 而跳过后续单元
+        if (needPassContent && anchorLeafSet.size > 0 && !anchorLeafSet.has(String(node.id))) {
+            needPassContent = false;
+        }
         const c = await apiGetContent(courseId, node.id, CT.STUDENT_COURSE);
         if (!c || c.code !== 200) continue;
-        const list = Array.isArray(c.data) ? c.data : (c.data && c.data.list) || [];
+        let list = Array.isArray(c.data) ? c.data : (c.data && c.data.list) || [];
+        if (needPassContent) {
+            const ci = list.findIndex(x => x && String(x.id) === anchorContent);
+            if (ci >= 0) {
+                needPassContent = false;
+                list = list.slice(ci + 1);
+            } else {
+                // 若起始目录是单个叶子但其中已不含 anchorContent（例如用户手动翻页后 URL 未更新），
+                // 仅在处于多叶子父节点范围内或未命中 anchorCat 时继续跳过前序叶子
+                if (anchorLeafSet.size !== 1) continue;
+                needPassContent = false;
+            }
+        }
         const next = list.find(x => x && x.id && !doneSet.has(String(x.id)));
-        if (next) return { catalogId: node.id, contentId: next.id, title: node.title || '' };
+        if (next) return { catalogId: node.id, contentId: next.id, title: node.title || '', type: next.type };
         await sleep(rnd(100, 200));
     }
     return null;
 }
 
-// 跳到某个内容项的阅读器页
+// 跳到某个内容项的阅读器页（保留当前路由的 student_course / public_course 段）
 function gotoContent(courseId, catalogId, contentId) {
-    const url = location.origin + '/course_center/reader/student_course/' + courseId
+    const r = parseReaderRoute();
+    const seg = (r && r.type) ? r.type : 'student_course';
+    const url = location.origin + '/course_center/reader/' + seg + '/' + courseId
         + '?catalogId=' + catalogId + '&contentId=' + contentId;
     location.href = url;
 }
 
 // 处理完当前节后推进到下一节；由 doOneRound 尾部调用
-async function autoAdvance() {
+async function autoAdvance(_depth) {
+    const depth = _depth || 0;
     const st = getAutoRun();
     if (!st || !st.active) return false;
     const courseId = st.courseId || currentCourseId();
-    if (!courseId) { setAutoRun(null); status('自动刷课：无法确定课程，已停止'); return false; }
+    if (!courseId) { stopRun('自动刷课：无法确定课程，已停止'); return false; }
 
     const r = parseReaderRoute();
     if (r && r.contentId) st.done = Array.from(new Set((st.done || []).concat([String(r.contentId)])));
@@ -2097,27 +2828,52 @@ async function autoAdvance() {
     setAutoRun(st);
 
     const doneSet = new Set((st.done || []).map(String));
-    const next = await findNextTarget(courseId, doneSet);
+    const ignoreProgress = st.ignoreProgress !== undefined ? !!st.ignoreProgress : getIgnoreProgress();
+    const anchor = (st.startCatalogId || st.startContentId) ? { catalogId: st.startCatalogId, contentId: st.startContentId } : null;
+    const next = await findNextTarget(courseId, doneSet, ignoreProgress, anchor);
+    if (!running || !(getAutoRun() || {}).active) return false;
 
-    if (next && next.error) { status('自动刷课：' + next.error + '，已停止'); setAutoRun(null); return false; }
+    if (next && next.error) { stopRun('自动刷课：' + next.error + '，已停止'); return false; }
     if (!next) {
-        setAutoRun(null);
         status('★ 自动刷课完成：该课程已无未完成内容（共处理 ' + doneSet.size + ' 项）');
         stopRun('全部完成');
         return false;
     }
-    if (next.contentId === (r && r.contentId)) {
-        // 没推进（例如服务端尚未更新进度）——避免原地打转
+    const targetKey = next.catalogId + ':' + next.contentId;
+    if (st.lastTarget === targetKey || String(next.contentId) === String(r && r.contentId)) {
+        // 上次跳去 targetKey 后仍停在原页（可能被站点重定向回原页/锁定/非独立页）：
+        // 把无法停留的目标记入 done 跳过，并优先尝试页面内翻页按钮，避免原地死等
         st.stuck = (st.stuck || 0) + 1;
+        if (next.contentId) st.done = Array.from(new Set((st.done || []).concat([String(next.contentId)])));
         setAutoRun(st);
-        if (st.stuck >= 3) { setAutoRun(null); status('自动刷课：连续 3 次未见推进，已停止'); stopRun('未见推进'); return false; }
-    } else {
-        st.stuck = 0;
-        setAutoRun(st);
+        log('跳转目标未生效，跳过该项', { targetKey, current: r && r.contentId, stuck: st.stuck });
+        if (st.stuck >= 5) { stopRun('自动刷课：连续多次未见推进，已停止'); return false; }
+        status('目标 ' + next.contentId + ' 跳转未生效，已跳过并查找下一项...');
+        return autoAdvance(depth + 1);
     }
+    // 非习题项（type !== 14，如文本/音频/图片头）直接调接口标为完成并跳过，避免为同章不同 contentId 多刷新一次整页
+    if (next.type !== undefined && next.type !== null && Number(next.type) !== 14 && depth < 30) {
+        if (next.catalogId) await apiMarkContentDone(courseId, next.catalogId, next.contentId);
+        st.done = Array.from(new Set((st.done || []).concat([String(next.contentId)])));
+        st.startCatalogId = next.catalogId;
+        st.startContentId = null;
+        setAutoRun(st);
+        log('跳过非习题项（免整页刷新）', { catalogId: next.catalogId, contentId: next.contentId, type: next.type });
+        await sleep(rnd(120, 220));
+        if (!running || !(getAutoRun() || {}).active) return false;
+        return autoAdvance(depth + 1);
+    }
+    st.stuck = 0;
+    st.lastTarget = targetKey;
+    // 推进锚点到已定位的新目录，避免后续每次都从头扫描整棵目录树
+    st.startCatalogId = next.catalogId;
+    st.startContentId = null;
+    setAutoRun(st);
+    log('autoAdvance 跳转', { from: r && r.contentId, to: targetKey, title: next.title });
     status('自动刷课 → 下一节：' + String(next.title).slice(0, 18)
         + '（已处理 ' + doneSet.size + ' 项，剩余待刷）');
     await sleep(rnd(600, 1000));
+    if (!running || !(getAutoRun() || {}).active) return false;
     gotoContent(courseId, next.catalogId, next.contentId);
     return true;
 }
@@ -2129,26 +2885,37 @@ async function startAutoRun() {
         status('未能确定课程：请进入课程内页，或在面板「课程」下拉中选择一门');
         return false;
     }
-    const st = { active: true, courseId: courseId, done: [], stuck: 0 };
-    // 记录当前已处理的节，避免重复
+    const ignoreProgress = getIgnoreProgress();
+    const st = { active: true, courseId: courseId, done: [], stuck: 0, ignoreProgress: ignoreProgress };
+    // 记录当前起始位置，避免从中间启动时跳回开头（兼容 DOM 激活节点，防 SPA 翻页不改 URL）
     const r = parseReaderRoute();
-    if (r && r.contentId) st.done.push(String(r.contentId));
+    const activeChap = $1('.chapter-section.active, .chapter-section.course.active, .chapter-section[data-active="true"]');
+    const domCat = activeChap && activeChap.dataset && activeChap.dataset.catalogId ? toSafeId(activeChap.dataset.catalogId) : null;
+    const activeItem = $1('.content-item.active, .content-item[data-active="true"]');
+    const domContent = activeItem && activeItem.dataset && activeItem.dataset.contentId ? toSafeId(activeItem.dataset.contentId) : null;
+    const startCat = domCat || (r && r.catalogId) || null;
+    const startContent = domContent || (r && r.contentId) || null;
+    if (startContent) st.done.push(String(startContent));
+    if (r && r.contentId) st.done = Array.from(new Set(st.done.concat([String(r.contentId)])));
+    if (startCat || startContent) { st.startCatalogId = startCat; st.startContentId = startContent; }
     setAutoRun(st);
 
     if (r) {
         // 已在阅读器：先处理当前节，其尾部会自动推进
-        status('自动刷课已启动（先处理当前节，再自动往下）');
+        status('自动刷课已启动（先处理当前节，再自动往下' + (ignoreProgress ? '·无视完成度' : '') + '）');
         return true;
     }
-    // 在课程页：直接定位到进度不足的第一项
-    status('自动刷课：正在查找进度不足的内容...');
-    const next = await findNextTarget(courseId, new Set());
+    // 在课程页：定位到第一项待处理内容
+    status(ignoreProgress ? '自动刷课：无视完成度，正在查找首节内容...' : '自动刷课：正在查找进度不足的内容...');
+    const next = await findNextTarget(courseId, new Set(), ignoreProgress);
+    if (!(getAutoRun() || {}).active) return false;
     if (next && next.error) { status('自动刷课：' + next.error); setAutoRun(null); return false; }
     if (!next) { status('★ 该课程已无未完成内容'); setAutoRun(null); return false; }
     status('自动刷课 → 首节：' + String(next.title).slice(0, 18));
     await sleep(rnd(400, 700));
+    if (!(getAutoRun() || {}).active) return false;
     gotoContent(courseId, next.catalogId, next.contentId);
-    return true;
+    return 'navigated';
 }
 //
 // 设计要点（来自 issue #2 的实测反馈）：
@@ -2350,10 +3117,10 @@ async function selfCheck() {
 const REPORT_KEY = 'tsh_auto_brush_report';
 let reportConfig = { consent: null, consentVersion: '', enabled: false, owner: '', repo: '', token: '', lastReport: 0 };
 function loadReportConfig() {
-    try { const s = localStorage.getItem(REPORT_KEY); if (s) reportConfig = Object.assign(reportConfig, JSON.parse(s)); } catch (e) {}
+    try { const s = secretGet(REPORT_KEY); if (s) reportConfig = Object.assign(reportConfig, JSON.parse(s)); } catch (e) {}
 }
 function saveReportConfig() {
-    try { localStorage.setItem(REPORT_KEY, JSON.stringify(reportConfig)); } catch (e) {}
+    try { secretSet(REPORT_KEY, JSON.stringify(reportConfig)); } catch (e) {}
 }
 
 // 探针：对照【新站】结构。v2.0.0 起改为新站选择器。
@@ -2378,7 +3145,7 @@ async function reportIssue(reason) {
         '**脚本版本**：v' + SCRIPT_VERSION,
         '**站点**：' + location.origin,
         '**页面**：' + (location.origin + pathMasked).slice(0, 120),
-        '**构建版本**：' + (window.__BUILD_VERSION__ || '未知'),
+        '**构建版本**：' + ((typeof unsafeWindow !== 'undefined' && unsafeWindow.__BUILD_VERSION__) || window.__BUILD_VERSION__ || '未知'),
         '**时间**：' + new Date().toLocaleString('zh-CN'),
         '**检测**：核心 DOM 探针全未命中（站点可能再次改版）',
         '**原因**：' + (reason || '脚本失效检测触发'),
@@ -2392,16 +3159,17 @@ async function reportIssue(reason) {
     ].join('\n');
 
     try {
-        const resp = await fetch('https://api.github.com/repos/' + reportConfig.owner + '/' + reportConfig.repo + '/issues', {
-            method: 'POST',
-            headers: {
+        const resp = await httpPost(
+            'https://api.github.com/repos/' + reportConfig.owner + '/' + reportConfig.repo + '/issues',
+            {
                 'Authorization': 'Bearer ' + reportConfig.token,
                 'Content-Type': 'application/json',
                 'Accept': 'application/vnd.github+json',
                 'X-GitHub-Api-Version': '2022-11-28'
             },
-            body: JSON.stringify({ title, body })
-        });
+            JSON.stringify({ title, body }),
+            30000
+        );
         if (resp.ok) {
             reportConfig.lastReport = now;
             saveReportConfig();
@@ -2429,13 +3197,13 @@ async function doOneRound() {
     // 限流冷却（站点自身无退避，必须由脚本控制节奏）
     if (isRateLimited()) {
         status('限流冷却中 ' + rateLimitRemainSec() + 's，稍后自动继续');
-        return;
+        return 'wait';
     }
     const route = parseReaderRoute();
     if (!route) {
-        if (isCoursePage()) { status('请在课程中打开具体教材/课程章节'); return; }
+        if (isCoursePage()) { status('请在课程中打开具体教材/课程章节'); return 'wait'; }
         status('当前不是阅读器页面，请进入教材/课程阅读页');
-        return;
+        return 'wait';
     }
     // 有效性检测（仅阅读器页）
     if (!checkScriptValidity()) {
@@ -2443,7 +3211,7 @@ async function doOneRound() {
         if (invalidRounds >= 10) {
             const reported = await reportIssue('核心 DOM 探针连续 10 轮未命中');
             stopRun('脚本可能已失效（站点结构不匹配），' + (reported ? '已自动上报 issue' : '请检查/更新脚本'));
-            return;
+            return 'stop';
         }
         status('页面结构异常（' + invalidRounds + '/10），等待确认...');
     } else {
@@ -2451,7 +3219,7 @@ async function doOneRound() {
     }
 
     roundCount++;
-    if (roundCount > MAX_ROUNDS) { stopRun('达到最大轮次保护(' + MAX_ROUNDS + ')，已停止'); return; }
+    if (roundCount > MAX_ROUNDS) { stopRun('达到最大轮次保护(' + MAX_ROUNDS + ')，已停止'); return 'stop'; }
 
     // 0) 判分策略 —— 必须在作答之前分清模式
     //
@@ -2475,26 +3243,39 @@ async function doOneRound() {
     const data = await loadCurrentExercise();
     if (!data) {
         noProgressRounds++;
-        if (noProgressRounds >= 3) { noProgressRounds = 0; stopRun('连续取题失败，已停止'); }
-        return;
+        if (noProgressRounds >= 3) { noProgressRounds = 0; stopRun('连续取题失败，已停止'); return 'stop'; }
+        return 'wait';
     }
 
     const questions = data.questionVOList || [];
     if (questions.length) {
         // 语音评测题需真实录音，无法自动作答 —— 明确告知并跳过，避免误判为脚本故障
+        const leafQuestions = flattenLeafQuestions(questions);
         const speechCards = getExerciseItems().filter(cardNeedsSpeech);
-        if (speechCards.length) {
-            status('本节含 ' + speechCards.length + ' 道语音题（需真人录音），无法自动作答，直接跳过');
-            log('语音题卡片', speechCards);
+        const speechQs = leafQuestions.filter(q => isSpeechType(q.type));
+        const speechCount = Math.max(speechCards.length, speechQs.length);
+        if (speechCount) {
+            status('本节含 ' + speechCount + ' 道语音题（需真人录音），无法自动作答，直接跳过');
+            log('语音题命中明细', {
+                cardCount: speechCards.length,
+                apiSpeechTypes: speechQs.map(q => q.type),
+                allTypes: leafQuestions.map(q => q.type)
+            });
             await sleep(rnd(600, 1000));
             // 标记内容完成并尝试翻页，让用户自行处理语音题
             if (route.catalogId) await apiMarkContentDone(route.bizId, route.catalogId, route.contentId || 0);
+            if ((getAutoRun() || {}).active) {
+                noProgressRounds = 0;
+                status('跳过语音题，交由自动刷课推进下一节');
+                return 'done';
+            }
             const movedBySpeech = await clickPagination('next');
             if (!movedBySpeech) {
                 noProgressRounds++;
-                if (noProgressRounds >= 3) { noProgressRounds = 0; stopRun('遇到语音题且无法翻页，已停止'); }
+                if (noProgressRounds >= 3) { noProgressRounds = 0; stopRun('遇到语音题且无法翻页，已停止'); return 'stop'; }
+                return 'wait';
             } else { noProgressRounds = 0; }
-            return;
+            return 'done';
         }
 
         // 判定是否已全部作答
@@ -2515,12 +3296,12 @@ async function doOneRound() {
             // 客观题不需要 AI：轮询就能从服务端拿到权威 standardAnswer，
             // 比 AI 更准（实测同一题 AI 五空全错、轮询得到的全对），且零 token 成本。
             // 主观题才是 AI 唯一必要的场景 —— 服务端对它们不下发答案。
-            let left = questions.filter(q => !hasUserAnswer(q));
+            let left = flattenLeafQuestions(questions).filter(q => !hasUserAnswer(q));
             // 分流优先采用**服务端行为证据**（gradedKindOf），标签只作兜底：
             // 有返回时以 answerStatus 为准，避免站点标签不准导致白调 AI 或白轮询。
             const kindMap = buildAnswerMap(currentResp);
             const subjectiveLeft = left.filter(q => {
-                const kind = gradedKindOf(kindMap.get(Number(q.id)));
+                const kind = gradedKindOf(kindMap.get(toSafeId(q.id)));
                 if (kind === 'subjective') return true;
                 if (kind === 'objective') return false;
                 return isSubjective(q);          // 尚无返回 → 退回 obSub/题型标签
@@ -2535,14 +3316,14 @@ async function doOneRound() {
                 } else {
                     status('本节含 ' + subjectiveLeft.length + ' 道主观题，服务端不下发答案 —— 需配置 AI 才能作答');
                 }
-                left = questions.filter(q => !hasUserAnswer(q));
+                left = flattenLeafQuestions(questions).filter(q => !hasUserAnswer(q));
             }
             const objectivePending = left.filter(q => !isSubjective(q)).length;
             if (objectivePending) {
                 log('客观题 ' + objectivePending + ' 道交由轮询取权威答案（不调用 AI）');
             }
 
-            if (!getExerciseItems().length) { status('未找到题卡元素'); return; }
+            if (!getExerciseItems().length) { status('未找到题卡元素'); return 'wait'; }
 
             // 路径 3：试错取答案。
             //
@@ -2558,8 +3339,8 @@ async function doOneRound() {
             // 只补空白（见 retryUntilAnswer），并最终用服务端答案闭环提交，
             // 因此实际是单调改善：中途中断最多停在当前水平，不会比不试错更差。
             const amap = buildAnswerMap(currentResp);
-            const hasOfficialAnswer = questions.length > 0 && questions.every(q => {
-                const a = amap.get(Number(q.id));
+            const hasOfficialAnswer = leafQuestions.length > 0 && leafQuestions.every(q => {
+                const a = amap.get(toSafeId(q.id));
                 return !!(a && a.answer);
             });
             const threshold = answerRevealThreshold(policy);
@@ -2574,43 +3355,49 @@ async function doOneRound() {
                     }
                     status('试错取答案：服务端在答错 ' + threshold + ' 次后下发标准答案');
                     const got = await retryUntilAnswer(route, questions, threshold);
-                    if (!got) status('试错未取得标准答案，按当前作答提交');
-                    left = questions.filter(q => !hasUserAnswer(q));
+                    if (got) { noProgressRounds = 0; return 'done'; }
+                    status('试错未取得标准答案，按当前作答提交');
+                    left = flattenLeafQuestions((currentResp && currentResp.questionVOList) || questions).filter(q => !hasUserAnswer(q));
                 }
             }
 
             // 站点前端有硬门禁：未答完提交会被拦下（请完成所有习题后再提交）。
             if (left.length) {
-                // 【自动刷课时不能停】有些题本就无法自动作答 —— 典型是语音题（oral_*）：
-                // 它走第三方语音评测（讯飞），需要真实音频，空提交直接 500。
-                // 若在这里 stopRun，整个自动刷课就会卡在第一节语音题上。
-                // 交给 loop 尾部的 autoAdvance 继续：它会把当前 contentId 记入 done，
-                // 于是不会反复回到这里，而是跳到下一节。
                 if ((getAutoRun() || {}).active) {
-                    status('本节 ' + left.length + ' 题无法自动作答（语音题需真人录音），跳过并继续下一节');
-                    return;
+                    const leftTypes = Array.from(new Set(left.map(q => q.type || 'unknown'))).join(', ');
+                    status('本节 ' + left.length + ' 题无法自动作答（题型：' + leftTypes + '），跳过并继续下一节');
+                    return 'done';
                 }
                 stopRun('仍有 ' + left.length + ' 题无法作答，已停止以免空提交。');
-                return;
+                return 'stop';
             }
 
-            await submitAnswers();
+            const submitted = await submitAnswers();
+            if (!submitted) {
+                noProgressRounds++;
+                if (noProgressRounds >= 3) { noProgressRounds = 0; stopRun('连续提交失败，已停止'); return 'stop'; }
+                return 'wait';
+            }
             noProgressRounds = 0;
-            return;
+            return 'done';
         }
-        // 已全部作答：doRecord 有值即说明服务端已记录。
-        //
-        // 但如果存在**答错的题**（answerStatus 不是 1）、且服务端已下发标准答案，
-        // 就值得重做一次把它覆盖掉 —— 否则这一节的分数会永久停在错误值上。
-        // 这正是「拿分」的关键：站点既然后来给了正确答案，就没有理由让它白给。
+        // 已全部作答：检查答错且已有答案的题（redoList）与答错未下发答案的题（wrongNoAns）
         const doneMap = buildAnswerMap(currentResp);
-        const redoList = questions.filter(q => {
-            const a = doneMap.get(Number(q.id));
+        const redoList = leafQuestions.filter(q => {
+            const a = doneMap.get(toSafeId(q.id));
             if (!a) return false;
             const st = Number(a.status);
-            if (st === 1) return false;        // 已答对
-            if (st === -1) return false;       // 主观题，服务端不自动判分
-            return !!a.answer;                 // 答错 且 有官方答案 → 可覆盖
+            if (st === 1 || st === -1) return false;
+            if (!a.answer) return false;
+            if (AI_FILL_TYPES.has(q.type) && normalizeFillAnswer(a.answer) === null) return false;
+            return true;
+        });
+
+        const hasWrongNoAnsBefore = leafQuestions.some(q => {
+            const a = doneMap.get(toSafeId(q.id));
+            if (!a) return false;
+            const st = Number(a.status);
+            return (st === 2 || st === 3) && !isSpeechType(q.type) && !a.answer;
         });
 
         if (redoList.length) {
@@ -2620,60 +3407,105 @@ async function doOneRound() {
                 log('重做回填', rr);
                 if (rr.filled) {
                     await sleep(rnd(400, 800));
-                    await submitAnswers();
+                    const okRedo = await submitAnswers();
+                    if (!okRedo) {
+                        noProgressRounds++;
+                        if (noProgressRounds >= 3) { noProgressRounds = 0; stopRun('连续重做提交失败，已停止'); return 'stop'; }
+                        return 'wait';
+                    }
                     noProgressRounds = 0;
-                    return;
+                    if (!hasWrongNoAnsBefore) return 'done';
+                    // 同节还有答错未下发答案的题：重新取题后继续走 wrongNoAns 试错
+                    await sleep(rnd(1000, 1800));
+                    await loadCurrentExercise();
+                } else {
+                    status('重做未能填入答案（可能在查看态下无可写元素）');
                 }
-                status('重做未能填入答案（可能在查看态下无可写元素）');
             } else {
                 status('无法进入作答态，跳过重做');
+            }
+        }
+
+        // 先前已答错/部分正确（status=2/3）但尚未下发标准答案（未满 errorNumShow 次）→ 试错取答案
+        const latestMap = buildAnswerMap(currentResp);
+        const latestLeaves = flattenLeafQuestions((currentResp && currentResp.questionVOList) || questions);
+        const wrongNoAns = latestLeaves.filter(q => {
+            const a = latestMap.get(toSafeId(q.id));
+            if (!a) return false;
+            const st = Number(a.status);
+            if (st !== 2 && st !== 3) return false;
+            if (isSpeechType(q.type)) return false;
+            return !a.answer;
+        });
+
+        if (wrongNoAns.length) {
+            const threshold = answerRevealThreshold(policy);
+            if (!Number.isFinite(threshold)) {
+                status('本节有 ' + wrongNoAns.length + ' 题答错但未下发答案，且缺少 errorNumShow，跳过试错');
+            } else {
+                status('本节有 ' + wrongNoAns.length + ' 题答错且未下发答案，试错取答案（阈值 ' + threshold + ' 次）');
+                const got = await retryUntilAnswer(route, (currentResp && currentResp.questionVOList) || questions, threshold);
+                if (got) {
+                    noProgressRounds = 0;
+                    return 'done';
+                }
+                status('错题试错未取得标准答案，继续推进');
             }
         }
 
         status('本节已作答完成（成绩记' + strat.gradeBy + '），推进下一节');
         noProgressRounds = 0;
         if (route.catalogId) await apiMarkContentDone(route.bizId, route.catalogId, route.contentId || 0);
+        if ((getAutoRun() || {}).active) return 'done';
         const movedNext = await clickPagination('next');
         if (!movedNext) {
             noProgressRounds++;
-            if (noProgressRounds >= 3) { noProgressRounds = 0; stopRun('已到最后一页，全部完成'); }
+            if (noProgressRounds >= 3) { noProgressRounds = 0; stopRun('已到最后一页，全部完成'); return 'stop'; }
             else status('未检测到下一页（' + noProgressRounds + '/3），等待后重试');
+            return 'wait';
         }
-        return;
+        return 'done';
     }
 
     // 2) 无题（阅读类内容）：标记完成 + 翻页
     if (route.catalogId) {
         await apiMarkContentDone(route.bizId, route.catalogId, route.contentId || 0);
     }
+    if ((getAutoRun() || {}).active) {
+        noProgressRounds = 0;
+        status('本节无题，交由自动刷课推进下一节');
+        return 'done';
+    }
     status('翻下一页');
     const moved = await clickPagination('next');
     if (!moved) {
         noProgressRounds++;
-        if (noProgressRounds >= 3) { noProgressRounds = 0; stopRun('已到最后一页，全部完成'); }
+        if (noProgressRounds >= 3) { noProgressRounds = 0; stopRun('已到最后一页，全部完成'); return 'stop'; }
         else status('未检测到下一页（' + noProgressRounds + '/3），等待后重试');
-    } else {
-        noProgressRounds = 0;
+        return 'wait';
     }
+    noProgressRounds = 0;
+    return 'done';
 }
 
 async function loop() {
     if (!running) return;
+    let res = 'wait';
     try {
-        await doOneRound();
+        res = await doOneRound();
     } catch (e) {
         log('轮次异常', e);
         status('轮次异常：' + (e && e.message ? e.message : e));
+        res = 'wait';
     }
     if (!running) return;
-    // 自动连续刷课：一轮结束后推进到下一节。
-    // autoAdvance 走 location.href 导航，本页随即重载 → 直接返回结束本页循环，
-    // 新页面加载后由启动逻辑从持久化状态恢复继续刷。
-    if ((getAutoRun() || {}).active) {
+    // 仅在当前节真正完成或主动跳过（res === 'done'）时推进下一节；
+    // 限流冷却、取题失败、提交失败或异常时绝不标记 done / 跳走。
+    if (res === 'done' && (getAutoRun() || {}).active) {
         const advanced = await autoAdvance();
         if (advanced) return;
     }
-    timer = setTimeout(loop, rnd(6000, 10000));
+    if (running) timer = setTimeout(loop, rnd(6000, 10000));
 }
 
 function stopRun(msg) {
@@ -2743,13 +3575,13 @@ function mkUI() {
         '  <div id="b6-set-btn" title="设置">设置</div>' +
         '  <div id="b6-x">&times;</div>' +
         '</div>' +
-        '<div id="b6-reopen" title="展开面板">R</div>' +
         '<div id="b6-bd">' +
         '  <div id="b6-status">就绪</div>' +
         '  <div class="b6-group">' +
         '    <div class="b6-glabel">Operation · 执行</div>' +
         '    <button id="b6-start" class="b6-btn">开始刷课</button>' +
         '    <button id="b6-one" class="b6-btn">做一轮</button>' +
+        '    <label class="b6-label" style="margin:6px 0 0;font-size:11.5px;color:#4A5F73"><input type="checkbox" id="b6-ignore-progress"> 无视目录完成度（100% 也进入）</label>' +
         '  </div>' +
         '  <div class="b6-group">' +
         '    <div class="b6-glabel">Data · 数据</div>' +
@@ -2760,6 +3592,12 @@ function mkUI() {
         '  </div>' +
         '</div>';
     root.appendChild(panel);
+
+    const reopenBtn = document.createElement('div');
+    reopenBtn.id = 'b6-reopen';
+    reopenBtn.setAttribute('title', '展开面板');
+    reopenBtn.textContent = 'R';
+    root.appendChild(reopenBtn);
 
     const sp = document.createElement('div');
     sp.id = 'b6-settings';
@@ -2821,22 +3659,47 @@ function mkUI() {
     mkDrag($1('#b6-hd'), panel);
     mkDrag($1('#b6-s-hd'), sp);
 
+    let starting = false;
     $1('#b6-start').addEventListener('click', async () => {
         const b = $1('#b6-start');
-        if (running || (getAutoRun() || {}).active) { stopRun('已停止'); return; }
+        if (running || (getAutoRun() || {}).active) { starting = false; stopRun('已停止'); return; }
+        if (starting) return;
+        starting = true;
         running = true; roundCount = 0; noProgressRounds = 0; invalidRounds = 0;
         b.textContent = '停止';
-        // 在课程页/目录页点击 → 自动定位到进度不足的内容并跳转；
-        // 在阅读器页点击 → 启动跨节连续刷（本页先处理，尾部自动推进）。
-        const ok = await startAutoRun();
-        if (!ok) { running = false; b.textContent = '开始刷课'; return; }
-        status('运行中（自动连续刷课）');
-        loop();
+        try {
+            const ok = await startAutoRun();
+            if (!ok) { running = false; b.textContent = '开始刷课'; return; }
+            if (ok === 'navigated') { status('正在跳转到首节...'); return; }
+            if (!running) return;
+            status('运行中（自动连续刷课）');
+            loop();
+        } finally {
+            starting = false;
+        }
     });
+    const igEl = $1('#b6-ignore-progress');
+    if (igEl) {
+        igEl.checked = getIgnoreProgress();
+        igEl.addEventListener('change', () => {
+            setIgnoreProgress(igEl.checked);
+            status(igEl.checked ? '已开启：无视目录完成度（100% 也进入）' : '已关闭：仅刷未完成目录');
+        });
+    }
+    let oneBusy = false;
     $1('#b6-one').addEventListener('click', async () => {
+        if (running || oneBusy) { status('正在执行中，请稍候...'); return; }
+        oneBusy = true;
         status('执行一轮...');
-        await doOneRound();
-        status('本轮完成');
+        try {
+            const res = await doOneRound();
+            if (res === 'done') status('本轮完成');
+        } catch (e) {
+            log('单轮异常', e);
+            status('执行异常：' + (e && e.message ? e.message : e));
+        } finally {
+            oneBusy = false;
+        }
     });
     $1('#b6-x').addEventListener('click', () => {
         if (studyTimer) stopStudyFarm();
@@ -2880,10 +3743,16 @@ function mkUI() {
         if (scoreCooldown) { status('查询冷却中...'); return; }
         scoreCooldown = true;
         status('查询中...');
-        const d = await fetchScore();
-        show(formatScore(d));
-        status('成绩查询完成');
-        setTimeout(() => { scoreCooldown = false; }, 3000);
+        try {
+            const d = await fetchScore();
+            show(formatScore(d));
+            status('成绩查询完成');
+        } catch (e) {
+            show('查询异常：' + (e && e.message ? e.message : e));
+            status('查询异常');
+        } finally {
+            setTimeout(() => { scoreCooldown = false; }, 3000);
+        }
     });
 
     // 时长保活（站点自身每 10s 上报，本功能仅防 10 分钟空闲熔断）
@@ -2972,7 +3841,12 @@ setTimeout(mkUI, 1500);
 (function resumeAutoRun() {
     const st = getAutoRun();
     if (!st || !st.active) return;
+    if (detectEnvironment().kind === 'legacy') return;
+    if (!parseReaderRoute() && !isCoursePage()) return;
+    const ctx = currentCourseId();
+    if (ctx && st.courseId && String(ctx) !== String(st.courseId)) return;
     setTimeout(() => {
+        if (!(getAutoRun() || {}).active) return;
         const b = $1('#b6-start');
         if (b) b.textContent = '停止';
         running = true; roundCount = 0; noProgressRounds = 0; invalidRounds = 0;

@@ -188,6 +188,466 @@ function makeFetch(recorder) {
        T3.getOptions(page2.item1).length > 0);
   }
 
+  // ---------- 10. 新增回归：htmlToText / normalizeFillAnswer / expectAnswer / 语音题自动推进 ----------
+  {
+    // 10a. htmlToText 不依赖 innerHTML，支持 DOMParser 且回退安全去标签
+    const wA = makeEnv(buildPage(), READER_URL, makeFetch([]));
+    const TA = await loadScript(wA);
+    ok('htmlToText 去除标签并归一化空白',
+       TA.htmlToText('<p>Hello  <b>world</b><img src=x onerror="1"></p>') === 'Hello world');
+    let usedParser = false;
+    const wB = makeEnv(buildPage(), READER_URL, makeFetch([]));
+    wB.DOMParser = class {
+      parseFromString(str) {
+        usedParser = true;
+        return { body: { textContent: str.replace(/<[^>]*>/g, ' ') } };
+      }
+    };
+    const TB = await loadScript(wB);
+    ok('htmlToText 优先使用 DOMParser',
+       TB.htmlToText('<div>Hi <span>there</span></div>') === 'Hi there' && usedParser);
+
+    // 10b. normalizeFillAnswer 识别纯文本 "Answers will vary."
+    ok('normalizeFillAnswer 纯文本 Answers will vary 返回 null',
+       TA.normalizeFillAnswer('Answers will vary.') === null);
+    ok('normalizeFillAnswer 普通纯文本答案保留',
+       TA.normalizeFillAnswer('habitat') === 'habitat');
+
+    // 10c. 主观题已有 answerStatus=0/null 条目时，retryUntilAnswer 仍判定为不期望答案
+    let echoCalls = 0;
+    const wC = makeEnv(buildPage(), READER_URL, async (url) => {
+      const u = String(url);
+      if (u.includes('/question/echo/content/')) {
+        echoCalls++;
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            code: 200, message: 'ok',
+            data: {
+              answerCount: 0,
+              questionVOList: [
+                { id: 9101, type: 'essay_questions_answers', obSub: 'sub', doRecord: '', children: [] },
+                { id: 9102, type: 'fill_base', obSub: 'ob', doRecord: '', children: [] }
+              ],
+              questionAnswerItemVOList: [
+                { questionId: 9101, answer: '', userAnswer: '', answerStatus: 0 },
+                { questionId: 9102, answer: '[{"standardAnswer":"Answers will vary."}]', userAnswer: '', answerStatus: 2 }
+              ]
+            }
+          })
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ code: 200, message: 'ok', data: {} }) };
+    });
+    const TC = await loadScript(wC);
+    const route = { bizId: COURSE_ID, contentType: 2, catalogId: 13052, contentId: 23878 };
+    await TC.loadCurrentExercise();
+    const gotMixed = await TC.retryUntilAnswer(
+      route,
+      [
+        { id: 9101, type: 'essay_questions_answers', obSub: 'sub', doRecord: '', children: [] },
+        { id: 9102, type: 'fill_base', obSub: 'ob', doRecord: '', children: [] }
+      ],
+      3
+    );
+    ok('主观题(status=0)与答案多样填空不触发无谓轮询',
+       gotMixed === false && echoCalls === 1, { gotMixed, echoCalls });
+
+    // 10d. 自动刷课下遇到语音题（含按 q.type 识别的 oral_vocabulary_learning）且无法翻页，不调用 stopRun 清掉状态
+    const pageD = buildPage();
+    pageD.pgRight.disabled = true;
+    // 清掉题目里的其他无关项，仅保留空题卡，验证按 q.type 也能命中
+    const wD = makeEnv(pageD, READER_URL, async (url) => {
+      const u = String(url);
+      if (u.includes('/question/echo/content/')) {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            code: 200, message: 'ok',
+            data: {
+              answerCount: 0,
+              questionVOList: [{ id: 9201, type: 'oral_vocabulary_learning', obSub: 'sub', doRecord: '', children: [] }],
+              questionAnswerItemVOList: []
+            }
+          })
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ code: 200, message: 'ok', data: {} }) };
+    });
+    // 加速测试内的 sleep
+    const origSetTimeout = wD.setTimeout;
+    wD.setTimeout = (fn) => origSetTimeout(fn, 0);
+    const TD = await loadScript(wD);
+    TD.setAutoRun({ active: true, courseId: COURSE_ID, done: [], stuck: 0 });
+    for (let i = 0; i < 3; i++) await TD.doOneRound();
+    ok('自动刷课遇 oral_vocabulary_learning 且无法翻页时不清除 autoRun',
+       (TD.getAutoRun() || {}).active === true, TD.getAutoRun());
+
+    // 10e. ignoreProgress=true 时不跳过 progress=100 的目录(13053)
+    const callsE = [];
+    const wE = makeEnv(buildPage(), COURSE_URL, makeFetch(callsE));
+    const TE = await loadScript(wE);
+    ok('getIgnoreProgress 默认开启', TE.getIgnoreProgress() === true);
+    TE.setIgnoreProgress(false);
+    ok('setIgnoreProgress(false) 可关闭', TE.getIgnoreProgress() === false);
+    const nextWithDone = await TE.findNextTarget(COURSE_ID, new Set(['23878', '23879']), true);
+    ok('ignoreProgress=true 时进入 progress=100 的目录 13053',
+       !!nextWithDone && nextWithDone.catalogId === 13053 && nextWithDone.contentId === 23882, nextWithDone);
+
+    // 10f. 先前已答错且未下发答案（status=2, answer=""）→ 触发试错取答案并回填提交
+    const pageF = buildPage();
+    // 禁用 Submit 按钮（模拟查看态），走接口回退提交
+    pageF.submitBtn.disabled = true;
+    let echoF = 0, submitF = 0, lastSubmitted = null;
+    const wF = makeEnv(pageF, READER_URL, async (url, init) => {
+      const u = String(url);
+      if (u.includes('/detail')) {
+        return { ok: true, status: 200, json: async () => ({ code: 200, data: { learnMode: 1, errorNumShow: 3, freeShowAnswer: 1 } }) };
+      }
+      if (u.includes('/question/echo/content/')) {
+        echoF++;
+        const revealed = echoF >= 2;
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            code: 200, message: 'ok',
+            data: {
+              answerCount: 2,
+              questionVOList: [
+                { id: 9301, type: 'choice_single', obSub: 'ob', doRecord: '0', children: [] },
+                { id: 9302, type: 'choice_single', obSub: 'ob', doRecord: '0', children: [] }
+              ],
+              questionAnswerItemVOList: [
+                { questionId: 9301, answer: revealed ? '1' : '', userAnswer: '0', answerStatus: 2 },
+                { questionId: 9302, answer: '', userAnswer: '0', answerStatus: 1 }
+              ]
+            }
+          })
+        };
+      }
+      if (u.includes('/submit') || (init && init.method === 'POST' && init.body && String(init.body).includes('questionItemList'))) {
+        submitF++;
+        try { lastSubmitted = JSON.parse(init.body); } catch (e) {}
+        return { ok: true, status: 200, json: async () => ({ code: 200, message: 'ok', data: null }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ code: 200, message: 'ok', data: {} }) };
+    });
+    const origSTF = wF.setTimeout;
+    wF.setTimeout = (fn) => origSTF(fn, 0);
+    const TF = await loadScript(wF);
+    await TF.doOneRound();
+    const submitted9301 = lastSubmitted && (lastSubmitted.questionItemList || []).find(x => x.questionId === 9301);
+    ok('先前答错且未下发答案会触发试错提交并获取答案', echoF >= 2 && submitF >= 2, { echoF, submitF });
+    ok('试错拿到答案后已用正确答案覆盖提交', !!(submitted9301 && submitted9301.userAnswer === '1'), submitted9301);
+
+    // 10g. 组合题（combined_basic，如听力选择题）包含子题 → 占位试错、回填并提交子题答案
+    const pageG = buildPage();
+    // 只保留组合题题卡 item5（内含 data-child-question-id=9100, 9101）
+    const listG = pageG.item5.parentElement;
+    listG.children = [pageG.item5];
+    pageG.item5.dataset.questionId = '9500';
+    pageG.submitBtn.disabled = true;
+    let echoG = 0, submitG = 0, lastSubG = null;
+    const wG = makeEnv(pageG, READER_URL, async (url, init) => {
+      const u = String(url);
+      if (u.includes('/detail')) {
+        return { ok: true, status: 200, json: async () => ({ code: 200, data: { learnMode: 1, errorNumShow: 3, freeShowAnswer: 1 } }) };
+      }
+      if (u.includes('/question/echo/content/')) {
+        echoG++;
+        const revealed = echoG >= 2;
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            code: 200, message: 'ok',
+            data: {
+              answerCount: revealed ? 2 : 0,
+              questionVOList: [{
+                id: 9500, type: 'combined_basic', obSub: 'ob', doRecord: '',
+                children: [
+                  { id: 9100, type: 'choice_single', obSub: 'ob', doRecord: '', children: [] },
+                  { id: 9101, type: 'choice_single', obSub: 'ob', doRecord: '', children: [] }
+                ]
+              }],
+              questionAnswerItemVOList: revealed ? [
+                { questionId: 9100, answer: '1', userAnswer: '0', answerStatus: 2 },
+                { questionId: 9101, answer: '0', userAnswer: '0', answerStatus: 1 }
+              ] : []
+            }
+          })
+        };
+      }
+      if (init && init.method === 'POST' && init.body && String(init.body).includes('questionItemList')) {
+        submitG++;
+        try { lastSubG = JSON.parse(init.body); } catch (e) {}
+        return { ok: true, status: 200, json: async () => ({ code: 200, message: 'ok', data: null }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ code: 200, message: 'ok', data: {} }) };
+    });
+    const origSTG = wG.setTimeout;
+    wG.setTimeout = (fn) => origSTG(fn, 0);
+    const TG = await loadScript(wG);
+    await TG.doOneRound();
+    const s9100 = lastSubG && (lastSubG.questionItemList || []).find(x => x.questionId === 9100);
+    const s9101 = lastSubG && (lastSubG.questionItemList || []).find(x => x.questionId === 9101);
+    ok('组合题（听力选择）能正常试错并提交', echoG >= 2 && submitG >= 2, { echoG, submitG });
+    ok('组合题子题答案正确回填提交（9100=1, 9101=0）',
+       !!(s9100 && s9100.userAnswer === '1' && s9101 && s9101.userAnswer === '0'),
+       { s9100, s9101 });
+
+    // 10h. 自动刷课模式下 doOneRound 不再调用 clickPagination('next')，避免与 autoAdvance 打架
+    const pageH = buildPage();
+    let pgClicks = 0;
+    const origDispatch = pageH.pgRight.dispatchEvent.bind(pageH.pgRight);
+    pageH.pgRight.dispatchEvent = (e) => { if (e && e.type === 'click') pgClicks++; return origDispatch(e); };
+    const wH = makeEnv(pageH, READER_URL, async (url) => {
+      if (String(url).includes('/question/echo/content/')) {
+        return { ok: true, status: 200, json: async () => ({ code: 200, data: { answerCount: 0, questionVOList: [], questionAnswerItemVOList: [] } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ code: 200, data: {} }) };
+    });
+    const origSTH = wH.setTimeout;
+    wH.setTimeout = (fn) => origSTH(fn, 0);
+    const TH = await loadScript(wH);
+    TH.setAutoRun({ active: true, courseId: COURSE_ID, done: [], stuck: 0 });
+    await TH.doOneRound();
+    ok('自动刷课模式下不额外点击分页按钮（交由 autoAdvance 推进）', pgClicks === 0, pgClicks);
+
+    // 10i. judge_advanced（多行 T/F 判断题）支持 .ant-radio-group 行、T/F 值与对象答案；查看态触发 Retry
+    const { makeEl } = require('./harness');
+    const cardJ = makeEl('div', 'exercise-item');
+    const clicked = [];
+    for (let r = 0; r < 2; r++) {
+      const grp = makeEl('div', 'ant-radio-group');
+      ['uuid-t', 'uuid-f'].forEach((val, ci) => {
+        const lbl = makeEl('label', 'ant-radio-wrapper');
+        const inp = makeEl('input', '');
+        inp.attrs.type = 'radio';
+        inp.value = val;
+        inp.click = () => clicked.push(r + ':' + ci);
+        lbl.appendChild(inp);
+        grp.appendChild(lbl);
+      });
+      cardJ.appendChild(grp);
+    }
+    const okJ = TH.applyAnswer(cardJ, 'judge_advanced', ['T', { answer: 'F' }]);
+    ok('judge_advanced 识别 .ant-radio-group 行并支持 T/F 与对象答案',
+       okJ && clicked.join(',') === '0:0,1:1', { okJ, clicked });
+
+    // 查看态：antd 单选为 disabled 且存在 Retry 按钮（无 Submit）→ 必须点 Retry
+    const pageI = buildPage();
+    pageI.submitBtn.textContent = 'Retry';
+    pageI.item1.parentElement.children = [pageI.item5];
+    pageI.children5.forEach(c => c.querySelectorAll('input').forEach(inp => { inp.disabled = true; }));
+    let retryClicked = false;
+    const origRetryDisp = pageI.submitBtn.dispatchEvent.bind(pageI.submitBtn);
+    pageI.submitBtn.dispatchEvent = (e) => {
+      if (e && e.type === 'click') {
+        retryClicked = true;
+        pageI.children5.forEach(c => c.querySelectorAll('input').forEach(inp => { inp.disabled = false; }));
+        pageI.submitBtn.textContent = 'Submit';
+      }
+      return origRetryDisp(e);
+    };
+    const wI = makeEnv(pageI, READER_URL, makeFetch([]));
+    const origSTI = wI.setTimeout;
+    wI.setTimeout = (fn) => origSTI(fn, 0);
+    const TI = await loadScript(wI);
+    const editable = await TI.ensureEditableState();
+    ok('查看态（禁用单选 + Retry 按钮）会点击 Retry 进入作答态',
+       retryClicked && editable === true, { retryClicked, editable });
+
+    // 10j. 从中间位置启动（anchor=13053/23882）时只向后推进到 13054，不跳回开头的 13052
+    const nextFromMid = await TE.findNextTarget(
+      COURSE_ID,
+      new Set(['23882']),
+      true,
+      { catalogId: 13053, contentId: 23882 }
+    );
+    ok('从中间目录启动时只向后推进（13053 → 13054，不跳回 13052）',
+       !!nextFromMid && nextFromMid.catalogId === 13054 && nextFromMid.contentId === 23886,
+       nextFromMid);
+    // 同目录内从第 2 项（23879）启动，不回跳到第 1 项（23878）
+    const nextSameCat = await TE.findNextTarget(
+      COURSE_ID,
+      new Set(['23879']),
+      true,
+      { catalogId: 13052, contentId: 23879 }
+    );
+    ok('同目录中间项启动时不回跳到前一项（23879 → 23882）',
+       !!nextSameCat && nextSameCat.catalogId === 13053 && nextSameCat.contentId === 23882,
+       nextSameCat);
+
+    // 10k. 全量复查修复回归：AI 解析 / 空填空判定 / 雪花 ID / 多选防重复切换 / doOneRound 返回值 / 重复提交
+    ok('aiAnswerToValue("Answer: B") 不误取 A',
+       TH.aiAnswerToValue('Answer: B', { type: 'choice_single', extension: '[{"val":"opt0"},{"val":"opt1"}]' }) === '1');
+    ok('aiAnswerToValue("正确。") 识别中文标点',
+       TH.aiAnswerToValue('正确。', { type: 'judge_basic' }) === '1');
+    ok('hasUserAnswer 不把空 answer 的填空对象数组判为已答',
+       TH.hasUserAnswer({ type: 'fill_base', doRecord: '[{"idx":"1","answer":""}]' }) === false);
+    ok('toSafeId 安全整数转 Number、超界雪花 ID 保留 String',
+       TH.toSafeId('9001') === 9001 && TH.toSafeId('2095675591799939073') === '2095675591799939073');
+    // 多选：仅切换状态不一致的选项
+    const cardM = makeEl('div', 'exercise-item');
+    const toggled = [];
+    [true, true, false].forEach((initChecked, i) => {
+      const lbl = makeEl('label', 'ant-checkbox-wrapper');
+      const inp = makeEl('input', '');
+      inp.attrs.type = 'checkbox';
+      inp.value = String(i);
+      inp.checked = initChecked;
+      inp.click = () => { inp.checked = !inp.checked; toggled.push(i); };
+      lbl.appendChild(inp);
+      cardM.appendChild(lbl);
+    });
+    TH.applyAnswer(cardM, 'choice_multiple', ['0', '2']);
+    ok('多选保留已选正确项(0)、取消旧错项(1)、勾选新项(2)', toggled.join(',') === '1,2', toggled);
+    // 10f 中 submitF 应为 2（1 次试错 + 1 次回填，无重复提交），10g 中 submitG 也应为 2
+    ok('retryUntilAnswer 成功后无重复提交（10g submitG === 2）', submitG === 2, submitG);
+    // 限流冷却时 doOneRound 返回 wait（不推进下一节）
+    const wWait = makeEnv(buildPage(), READER_URL, makeFetch([]));
+    const TWait = await loadScript(wWait);
+    TWait.enterRateLimit();
+    const resWait = await TWait.doOneRound();
+    ok('限流冷却时 doOneRound 返回 wait', resWait === 'wait', resWait);
+
+    // 10l. URL 的 catalogId 是父节点（13049）且 contentId 在中间（23882）→ 不跳回 13052/23878，直接到 13054/23886
+    const nextFromParentAnchor = await TE.findNextTarget(
+      COURSE_ID,
+      new Set(['23882']),
+      true,
+      { catalogId: 13049, contentId: 23882 }
+    );
+    ok('父节点 catalogId(13049) + 中间 contentId(23882) 推进到 13054/23886',
+       !!nextFromParentAnchor && nextFromParentAnchor.catalogId === 13054 && nextFromParentAnchor.contentId === 23886,
+       nextFromParentAnchor);
+
+    // 仅传 contentId（无 catalogId）也能跳过前序叶子
+    const nextByContentOnly = await TE.findNextTarget(
+      COURSE_ID,
+      new Set(['23882']),
+      true,
+      { catalogId: null, contentId: 23882 }
+    );
+    ok('仅凭 contentId(23882) 锚点也推进到 13054/23886',
+       !!nextByContentOnly && nextByContentOnly.catalogId === 13054 && nextByContentOnly.contentId === 23886,
+       nextByContentOnly);
+
+    // 10m. SPA 点侧边栏不改 URL：通过 performance resource timing 感知最新 contentId，并忽略脚本自身请求
+    const perfEntries = [];
+    const wM = makeEnv(buildPage(), READER_URL, async (url) => {
+      perfEntries.push({ name: String(url) });
+      return { ok: true, status: 200, json: async () => ({ code: 200, data: { questionVOList: [], questionAnswerItemVOList: [] } }) };
+    });
+    wM.performance = { getEntriesByType: (t) => (t === 'resource' ? perfEntries : []) };
+    const TM = await loadScript(wM);
+    // 模拟页面自己切到 23882（URL 仍停留在 catalogId=13049&contentId=23878）
+    perfEntries.push({ name: 'https://zhjyapi.tsinghuaelt.com/elt-user/question/echo/content/23882/answer?content_type=2&biz_id=' + COURSE_ID });
+    const rM = TM.parseReaderRoute();
+    ok('URL 未变时 parseReaderRoute 感知到 SPA 最新 contentId(23882) 并清空过期 catalogId',
+       rM && rM.contentId === 23882 && rM.catalogId === null, rM);
+    // 脚本自身请求 99999 不应覆盖 _observedContentId
+    await TM.api('/question/echo/content/99999/answer', { params: { content_type: 2 } });
+    const rM2 = TM.parseReaderRoute();
+    ok('脚本自身发起的取题请求不污染 observedContentId', rM2 && rM2.contentId === 23882, rM2);
+
+    // 10n. judge_advanced 无行容器（6 个平铺 .ant-radio-wrapper，内含 input）按两两成行识别
+    const cardJ2 = makeEl('div', 'exercise-item');
+    const clicked2 = [];
+    for (let i = 0; i < 6; i++) {
+      const lbl = makeEl('label', 'ant-radio-wrapper');
+      const inp = makeEl('input', '');
+      inp.attrs.type = 'radio';
+      inp.value = i % 2 === 0 ? 'uuid-t' : 'uuid-f';
+      inp.click = () => clicked2.push(i);
+      lbl.appendChild(inp);
+      cardJ2.appendChild(lbl);
+    }
+    const okJ2 = TH.applyAnswer(cardJ2, 'judge_advanced', ['T', 'F', 'T']);
+    ok('judge_advanced 平铺 6 个单选按 3 组 T/F 正确勾选(0,3,4)',
+       okJ2 && clicked2.join(',') === '0,3,4', { okJ2, clicked2 });
+
+    // 10o. 拖拽题（matching_onetoonedrag）支持占位试错与标准答案回填
+    const pageO = buildPage();
+    pageO.item4.parentElement.children = [pageO.item4];
+    pageO.item4.dataset.questionId = '9600';
+    pageO.submitBtn.disabled = true;
+    let echoO = 0, submitO = 0, lastSubO = null;
+    const wO = makeEnv(pageO, READER_URL, async (url, init) => {
+      const u = String(url);
+      if (u.includes('/detail')) {
+        return { ok: true, status: 200, json: async () => ({ code: 200, data: { learnMode: 1, errorNumShow: 3, freeShowAnswer: 1 } }) };
+      }
+      if (u.includes('/question/echo/content/')) {
+        echoO++;
+        const revealed = echoO >= 2;
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            code: 200, message: 'ok',
+            data: {
+              answerCount: revealed ? 1 : 0,
+              questionVOList: [{ id: 9600, type: 'matching_onetoonedrag', obSub: 'ob', doRecord: '', children: [] }],
+              questionAnswerItemVOList: revealed ? [{
+                questionId: 9600,
+                answer: JSON.stringify([{ idx: 'z0', answer: ['d1'] }, { idx: 'z1', answer: ['d0'] }]),
+                userAnswer: JSON.stringify([{ idx: 'z0', answer: ['d0'] }, { idx: 'z1', answer: ['d1'] }]),
+                answerStatus: 2
+              }] : []
+            }
+          })
+        };
+      }
+      if (init && init.method === 'POST' && init.body && String(init.body).includes('questionItemList')) {
+        submitO++;
+        try { lastSubO = JSON.parse(init.body); } catch (e) {}
+        return { ok: true, status: 200, json: async () => ({ code: 200, message: 'ok', data: null }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ code: 200, message: 'ok', data: {} }) };
+    });
+    const origSTO = wO.setTimeout;
+    wO.setTimeout = (fn) => origSTO(fn, 0);
+    const TO = await loadScript(wO);
+    await TO.doOneRound();
+    const s9600 = lastSubO && (lastSubO.questionItemList || []).find(x => x.questionId === 9600);
+    ok('拖拽题能通过占位试错并提交', echoO >= 2 && submitO === 2, { echoO, submitO });
+    ok('拖拽题拿到标准答案后正确回填提交', !!(s9600 && String(s9600.userAnswer).includes('"d1"')), s9600);
+
+    // 10p. SPA 保留隐藏的旧章节 .unit-exercise-preview（0x0）时，getExerciseItems 与 findSubmitButton 必须选中可见的当前章节
+    const pageP = buildPage();
+    const oldPreview = pageP.doc.querySelector('.unit-exercise-preview');
+    oldPreview.getBoundingClientRect = () => ({ left: 0, top: 0, width: 0, height: 0 });
+    const newPreview = makeEl('div', 'unit-exercise-preview');
+    const newItem = makeEl('div', 'exercise-item');
+    newItem.dataset.marker = 'visible-drag';
+    const newBtn = makeEl('button', 'ant-btn');
+    newBtn.textContent = 'Submit';
+    newBtn.dataset.marker = 'visible-submit';
+    newPreview.appendChild(newItem);
+    newPreview.appendChild(newBtn);
+    oldPreview.parentElement.appendChild(newPreview);
+    const TP = await loadScript(makeEnv(pageP, READER_URL, makeFetch([])));
+    const visItems = TP.getExerciseItems();
+    const visBtn = TP.findSubmitButton();
+    ok('getExerciseItems 跳过 0x0 隐藏预览区，返回当前可见题卡',
+       visItems.length === 1 && visItems[0].dataset.marker === 'visible-drag', visItems.map(x => x.dataset));
+    ok('findSubmitButton 跳过隐藏预览区，返回当前可见 Submit',
+       !!(visBtn && visBtn.dataset.marker === 'visible-submit'), visBtn && visBtn.dataset);
+
+    // 10q. normalizeFillAnswer 拆分 `/` / `／` / `;` 备选答案，同时保留分数/日期/URL
+    ok('normalizeFillAnswer 取 "don\'t / do not" 第一个备选',
+       TA.normalizeFillAnswer("don't / do not") === "don't");
+    ok('normalizeFillAnswer 结构化答案取 "/" 第一项并保留 "1/2"',
+       JSON.stringify(TA.normalizeFillAnswer([
+         { standardAnswer: 'big/large' },
+         { standardAnswer: '1/2' },
+         { standardAnswer: 'a；b' }
+       ])) === JSON.stringify(['big', '1/2', 'a']));
+    ok('normalizeFillAnswer 保留无协议头的网址路径 www.englang.com/info_courses',
+       TA.normalizeFillAnswer('www.englang.com/info_courses') === 'www.englang.com/info_courses'
+       && TA.normalizeFillAnswer('example.com/a/b; example.com/c') === 'example.com/a/b');
+  }
+
   console.log('\n=== 结果：' + pass + ' 通过 / ' + fail + ' 失败 ===\n');
   process.exit(fail ? 1 : 0);
 })().catch(e => { console.error('\n异常:', e && e.stack || e); process.exit(1); });

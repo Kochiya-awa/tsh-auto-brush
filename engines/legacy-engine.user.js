@@ -34,7 +34,7 @@ const rw = () => WORDS[rnd(0, WORDS.length)];
 // 派发 click（实测对 Angular (click) 绑定有效）
 function click(el) {
     if (!el) return false;
-    el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+    el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
     return true;
 }
 // 完整鼠标序列（部分组件监听 pointer/mouse 组合，顺序须与真实浏览器一致）

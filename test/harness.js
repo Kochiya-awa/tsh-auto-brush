@@ -9,7 +9,7 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const SCRIPT = path.resolve(__dirname, '..', '..', 'tsh-auto-brush', 'tsh-auto-brush.user.js');
+const SCRIPT = path.resolve(__dirname, '..', 'tsh-auto-brush.user.js');
 const raw = fs.readFileSync(SCRIPT, 'utf8');
 
 // --- 1. 构造可断言的虚拟 DOM ---
@@ -94,6 +94,9 @@ function makeEl(tag, cls, extra) {
 // 以及后代选择器 ".a .b"（简化为只匹配最后一段）
 function matches(el, sel) {
   sel = sel.trim();
+  if (sel.includes(',')) {
+    return sel.split(',').some(part => part.trim() && matches(el, part));
+  }
   const parts = sel.split(/\s+/);
   let last = parts[parts.length - 1];
 
@@ -371,7 +374,7 @@ function makeEnv(page, url, fetchImpl) {
 // 测试目标是**新版引擎**，因此必须注入到引擎 A 内部，而不是文件里第一处出现的位置
 // —— 在双引擎版中，若注入到旧站引擎会拿到错误的符号表（detectEnvironment 等不存在）。
 async function loadScript(win) {
-  const EXPORT_HOOK = 'globalThis.__TEST__ = { parseReaderRoute, decodeAnswer, buildAnswerMap, flattenForSubmit, detectType, getOptions, applyAnswer, hasUserAnswer, loadCurrentExercise, SEL, TYPE, ST, api, findSubmitButton, clickPagination, getExerciseItems, isReaderPage, checkScriptValidity, selfCheck, pageSignature, isSpeechType, cardNeedsSpeech, resolveOptionIndexes, getOptionValues, paginationCounter, isRateLimited, rateLimitRemainSec, enterRateLimit, RATE_LIMIT_COOLDOWN_MS, keepAliveTick, STUDY_ACTIVITY_EVENTS, normalizeDragPairs, applyDragAnswer, BARE_SCALAR_TYPES, EMPTY_AS_STRING, EMPTY_AS_OBJECT, simulateDragDrop, makeDataTransfer, detectEnvironment, waitForStableRender, classSummary, formatScore, fetchScore, formatDuration, formatRank, findNextTarget, startAutoRun, autoAdvance, getAutoRun, setAutoRun, currentCourseId, gotoContent, AUTO_RUN_KEY, fetchMyCourses, resolveCourseId, fillCourseSelect, isSubjective, AI_ESSAY_TYPES, gradedKindOf, retryUntilAnswer };';
+  const EXPORT_HOOK = 'globalThis.__TEST__ = { parseReaderRoute, decodeAnswer, buildAnswerMap, flattenForSubmit, detectType, getOptions, applyAnswer, hasUserAnswer, loadCurrentExercise, SEL, TYPE, ST, api, findSubmitButton, clickPagination, getExerciseItems, isReaderPage, checkScriptValidity, selfCheck, pageSignature, isSpeechType, cardNeedsSpeech, resolveOptionIndexes, getOptionValues, paginationCounter, isRateLimited, rateLimitRemainSec, enterRateLimit, RATE_LIMIT_COOLDOWN_MS, keepAliveTick, STUDY_ACTIVITY_EVENTS, normalizeDragPairs, applyDragAnswer, BARE_SCALAR_TYPES, EMPTY_AS_STRING, EMPTY_AS_OBJECT, simulateDragDrop, makeDataTransfer, detectEnvironment, waitForStableRender, classSummary, formatScore, fetchScore, formatDuration, formatRank, findNextTarget, startAutoRun, autoAdvance, getAutoRun, setAutoRun, currentCourseId, gotoContent, AUTO_RUN_KEY, fetchMyCourses, resolveCourseId, fillCourseSelect, isSubjective, AI_ESSAY_TYPES, gradedKindOf, retryUntilAnswer, htmlToText, normalizeFillAnswer, doOneRound, getIgnoreProgress, setIgnoreProgress, ensureEditableState, aiAnswerToValue, toSafeId };';
   let src = raw;
 
   const tailRe = /[ \t]*setTimeout\(mkUI,\s*1500\);/;
