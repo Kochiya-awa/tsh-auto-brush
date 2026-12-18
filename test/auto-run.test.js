@@ -646,6 +646,107 @@ function makeFetch(recorder) {
     ok('normalizeFillAnswer 保留无协议头的网址路径 www.englang.com/info_courses',
        TA.normalizeFillAnswer('www.englang.com/info_courses') === 'www.englang.com/info_courses'
        && TA.normalizeFillAnswer('example.com/a/b; example.com/c') === 'example.com/a/b');
+
+    // 10r. 任务取消机制：stopRun 立即中止挂起的 doOneRound 且旧 runId 无法影响新任务
+    let sideEffects = 0;
+    const wR = makeEnv(buildPage(), READER_URL, async (url, init) => {
+      const u = String(url);
+      if (u.includes('/submit') || u.includes('/content/record')) sideEffects++;
+      if (u.includes('/detail')) {
+        return { ok: true, status: 200, json: async () => ({ code: 200, data: { learnMode: 1, errorNumShow: 3 } }) };
+      }
+      if (u.includes('/question/echo/content/')) {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            code: 200,
+            data: { answerCount: 0, questionVOList: [{ id: 9701, type: 'choice_single', obSub: 'ob', doRecord: '', children: [] }], questionAnswerItemVOList: [{ questionId: 9701, answer: '0', userAnswer: '', answerStatus: 0 }] }
+          })
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ code: 200, data: {} }) };
+    });
+    const TR = await loadScript(wR);
+    const r1 = TR.beginRun().id;
+    let caughtCode = null;
+    const p1 = TR.doOneRound(r1).catch(e => { caughtCode = e && e.code; });
+    await new Promise(r => setTimeout(r, 30));
+    TR.stopRun('手动停止');
+    await p1;
+    ok('stopRun 立即中断挂起的 doOneRound 并抛出 TASK_CANCELLED', caughtCode === 'TASK_CANCELLED', caughtCode);
+    ok('取消后未触发提交或标记完成等外部副作用', sideEffects === 0, sideEffects);
+
+    // 停止后立即重启：旧 runId 无法取消新 runId
+    const rOld = TR.beginRun().id;
+    TR.stopRun('停旧');
+    const rNew = TR.beginRun().id;
+    TR.stopRun('旧任务误停', rOld);
+    ok('旧 runId 失效且 stopRun(msg, rOld) 不会停掉新任务 rNew',
+       TR.isRunCancelled(rOld) === true && TR.isRunCancelled(rNew) === false,
+       { oldCancelled: TR.isRunCancelled(rOld), newCancelled: TR.isRunCancelled(rNew) });
+
+    // 10s. SPA 切换章节防数据错配：在途旧响应被废弃，且 submitAnswers 拒绝跨章节提交
+    const perfS = [];
+    let resolveA = null;
+    let submitCallsS = 0;
+    const pageS = buildPage();
+    pageS.submitBtn.disabled = true;
+    const wS = makeEnv(pageS, READER_URL, (url, init) => {
+      const u = String(url);
+      perfS.push({ name: u });
+      if (u.includes('/submit/answer')) {
+        submitCallsS++;
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ code: 200, data: null }) });
+      }
+      if (u.includes('/question/echo/content/23878/answer')) {
+        return new Promise(res => { resolveA = res; });
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ code: 200, data: { questionVOList: [{ id: 9802, type: 'choice_single', doRecord: '0', children: [] }], questionAnswerItemVOList: [] } }) });
+    });
+    wS.performance = { getEntriesByType: (t) => (t === 'resource' ? perfS : []) };
+    const TS = await loadScript(wS);
+    const loadAPromise = TS.loadCurrentExercise();
+    // 在章节 A(23878) 返回前，页面 SPA 切到了章节 B(23882)
+    perfS.push({ name: 'https://zhjyapi.tsinghuaelt.com/elt-user/question/echo/content/23882/answer?content_type=2&biz_id=' + COURSE_ID });
+    resolveA({ ok: true, status: 200, json: async () => ({ code: 200, data: { questionVOList: [{ id: 9801, type: 'choice_single', doRecord: '0', children: [] }], questionAnswerItemVOList: [] } }) });
+    const resA = await loadAPromise;
+    ok('章节切换后，在途的旧章节取题响应被废弃（返回 null）', resA === null, resA);
+    // 先在章节 B(23882) 正常加载，再切换到 C(23886)，验证 submitAnswers 拒绝提交 B 的数据
+    await TS.loadCurrentExercise();
+    perfS.push({ name: 'https://zhjyapi.tsinghuaelt.com/elt-user/question/echo/content/23886/answer?content_type=2&biz_id=' + COURSE_ID });
+    const subOk = await TS.submitAnswers(undefined, { bizId: COURSE_ID, contentType: 2, contentId: 23882 });
+    ok('章节切换后 submitAnswers 拒绝跨章节提交', subOk === false && submitCallsS === 0, { subOk, submitCallsS });
+
+    // 10t. 提交状态机：confirmed / failed / pending_confirm / unknown（不能盲目返回 true）
+    const runSubmitCase = async (onClick) => {
+      const pg = buildPage();
+      const origDisp = pg.submitBtn.dispatchEvent.bind(pg.submitBtn);
+      pg.submitBtn.dispatchEvent = (e) => { if (e && e.type === 'click') onClick(pg); return origDisp(e); };
+      const w = makeEnv(pg, READER_URL, async () => ({ ok: true, status: 200, json: async () => ({ code: 200, data: { questionVOList: [{ id: 1, type: 'choice_single', doRecord: '0', children: [] }], questionAnswerItemVOList: [] } }) }));
+      const origST = w.setTimeout;
+      w.setTimeout = (fn) => origST(fn, 0);
+      const T = await loadScript(w);
+      await T.loadCurrentExercise();
+      return T.submitAnswersDetailed(undefined, { bizId: COURSE_ID, contentType: 2, contentId: 23878 });
+    };
+    const rConf = await runSubmitCase(pg => { pg.submitBtn.textContent = 'Retry'; });
+    ok('点 Submit 后变为 Retry → confirmed', rConf.ok === true && rConf.status === 'confirmed', rConf);
+    const rFail = await runSubmitCase(pg => {
+      const err = makeEl('div', 'ant-message-error'); err.textContent = '请完成所有习题后再提交'; pg.doc.body.appendChild(err);
+    });
+    ok('点 Submit 后出现校验错误提示 → failed', rFail.ok === false && rFail.status === 'failed', rFail);
+    const rPend = await runSubmitCase(pg => {
+      const m = makeEl('div', 'ant-modal-confirm'); m.textContent = '确认提交？'; pg.doc.body.appendChild(m);
+    });
+    ok('点 Submit 后弹出二次确认框 → pending_confirm', rPend.ok === false && rPend.status === 'pending_confirm', rPend);
+    const rUnk = await runSubmitCase(() => {});
+    ok('点 Submit 后无任何状态变化 → unknown（不误判成功）', rUnk.ok === false && rUnk.status === 'unknown', rUnk);
+
+    // 10u. setAutoRun 写入所有权：已取消的旧 runId 无法复活 localStorage 状态
+    const rOwn1 = TR.beginRun().id;
+    TR.stopRun('停止');
+    const wrote = TR.setAutoRun({ active: true, courseId: COURSE_ID, done: [] }, rOwn1);
+    ok('已取消的旧 runId 调用 setAutoRun 被拒绝', wrote === false && TR.getAutoRun() === null, { wrote, st: TR.getAutoRun() });
   }
 
   console.log('\n=== 结果：' + pass + ' 通过 / ' + fail + ' 失败 ===\n');

@@ -2,6 +2,16 @@
 
 本项目基于 [WASD258-jpg/tsh-auto-brush](https://github.com/WASD258-jpg/tsh-auto-brush) `v2.3.0`（GPL-3.0-only）修改并继续以 `GPL-3.0-only` 协议发布。
 
+## v2.3.2 (2026-12-18)
+
+### 修复（并发、取消与状态一致性）
+- **任务生命周期与真正可取消**：引入单调递增 `runId`、`AbortController` 与可取消 `sleep(ms, runId)`，全链路透传至 `loop`、`doOneRound`、`retryUntilAnswer`、`autoAdvance`、`findNextTarget`、`startAutoRun`、填充/提交及核心 `api*`/`httpPost` 请求。点击停止或重启时立即中断挂起的等待与在途 `fetch`/`GM_xmlhttpRequest`，禁止旧任务恢复执行后产生任何副作用；`stopRun(msg, runId)` 拒绝被过期旧任务误调用（`msg === null` 保留原状态提示）。
+- **SPA 切章防数据错配**：将 `currentResp` 绑定至课程/章节路由快照 `currentRespKey`（`bizId|contentType|contentId`）。`syncObservedRoute()` 检测到 `contentId` 变化时立即清空旧缓存；`loadCurrentExercise()` 返回后二次核对路由，废弃在途过期响应；`fillByAnswerMap()`、`fillByAI()`、`submitAnswers()`、`retryUntilAnswer()` 与 `doOneRound()` 关键节点均校验路由归属，发现切章立即停止并提示。
+- **可观测提交状态机**：新增 `submitAnswersDetailed()` 与 `waitForSubmitOutcome()`，点击 `Submit` 后轮询（最多 8s）区分 `confirmed`、`pending_confirm`、`failed` 与 `unknown`，不再将固定延迟视为成功。弹出二次确认框时立即停止等待用户手动处理；失败或结果未知时返回 `'wait'` 阻止离开未保存页面。`submitAnswers()` 仅在 `confirmed` 时返回 `true`。
+- **单轮与连续执行双向互斥**：`#b6-start` 启动前同步检查 `starting || oneBusy`；`#b6-one` 在运行中拒绝启动，单轮执行中再次点击可直接取消当前任务，且 `finally` 仅在 `_activeRunId === runId` 时释放锁。
+- **持久化运行状态写入所有权**：`setAutoRun(v, runId)` 在入口拒绝已取消的旧 `runId` 写入，防止 `stopRun()` 后旧任务在异步回调中复活 `tsh_auto_run`。
+- **测试**：在 `test/auto-run.test.js` 新增 10 项回归测试（合计 265 项全绿），并调整 `test/issue2-fixes.test.js` 中 `waitForStableRender` 源码正则以兼容 `runId` 参数。
+
 ## v2.3.1 (2026-12-18)
 
 ### 新增与增强

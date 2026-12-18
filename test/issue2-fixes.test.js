@@ -115,7 +115,7 @@ const noopFetch = async () => ({ ok: true, status: 200, json: async () => ({ cod
   // ---------- 7. 主循环等待渲染稳定（第 3 条的功能修复） ----------
   console.log('\n[7] 主循环取题前等待渲染稳定');
   {
-    ok('doOneRound 内调用 waitForStableRender', /await waitForStableRender\(5000\)/.test(src));
+    ok('doOneRound 内调用 waitForStableRender', /await waitForStableRender\(5000\b/.test(src));
     ok('selfCheck 内调用 waitForStableRender', /const stab = await waitForStableRender/.test(src));
   }
 

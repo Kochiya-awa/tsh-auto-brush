@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         TSH自动刷课
-// @version      2.3.1
+// @version      2.3.2
 // @namespace    wasd258-jpg.tsh-autobrush
 // @description  清华社英语在线自动刷课（双引擎版）。自动识别站点版本：新版 /course_center/ 与旧站 /legacy/ 均支持，装一次即可。功能：自动答题+章节推进+查成绩+学习时长保活。新版支持单选/多选/判断/填空/下拉/拖拽；语音题需真人录音。含结构自检。
 // @author       WASD258-jpg
@@ -19,7 +19,7 @@
 // ==/UserScript==
 
 /*
- * v2.3.1 —— 双引擎版（构建产物）
+ * v2.3.2 —— 双引擎版（构建产物）
  *
  * ⚠ 本文件由 test/build-dual.js 从 engines/ 目录组装生成，请勿直接编辑。
  *   修改逻辑请改：
@@ -47,7 +47,7 @@ function __TSH_NEW_ENGINE__() {
 
     'use strict';
 
-    const SCRIPT_VERSION = '2.3.1'; // 与 @version 保持一致
+    const SCRIPT_VERSION = '2.3.2'; // 与 @version 保持一致
 
     // ============================================================================
     // 1. 新站契约常量（逆向自线上产物，构建版本 20260930165203）
@@ -132,7 +132,60 @@ function __TSH_NEW_ENGINE__() {
 
     const $ = (s, p) => Array.from((p || document).querySelectorAll(s));
     const $1 = (s, p) => (p || document).querySelector(s);
-    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    // 任务生命周期与取消机制（单调递增 runId + AbortController + 可取消 sleep）
+    // 每次启动/单轮运行生成唯一 runId；停止或重新启动时立即令旧 runId 失效并中断挂起的等待与请求，
+    // 防止旧任务恢复执行后继续操作 DOM、提交答案或与新任务并发。
+    let _runSeq = 0;
+    let _activeRunId = 0;
+    let _activeAbort = null;
+    const _activeSleepTimers = new Set();
+
+    function makeCancelError() {
+        const err = new Error('TASK_CANCELLED');
+        err.code = 'TASK_CANCELLED';
+        err.name = 'AbortError';
+        return err;
+    }
+    function isCancelError(e) { return !!(e && e.code === 'TASK_CANCELLED'); }
+    function isRunCancelled(runId) { return !!runId && runId !== _activeRunId; }
+    function throwIfCancelled(runId) { if (isRunCancelled(runId)) throw makeCancelError(); }
+    function getRunSignal(runId) {
+        return (runId && runId === _activeRunId && _activeAbort) ? _activeAbort.signal : null;
+    }
+    function cancelActiveRun() {
+        _activeRunId = 0;
+        if (_activeAbort) {
+            try { _activeAbort.abort(); } catch (e) {}
+            _activeAbort = null;
+        }
+        Array.from(_activeSleepTimers).forEach(entry => {
+            clearTimeout(entry.id);
+            entry.wake();
+        });
+        _activeSleepTimers.clear();
+    }
+    function beginRun() {
+        cancelActiveRun();
+        _activeRunId = ++_runSeq;
+        _activeAbort = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        return { id: _activeRunId, signal: _activeAbort ? _activeAbort.signal : null };
+    }
+
+    function sleep(ms, runId) {
+        if (isRunCancelled(runId)) return Promise.reject(makeCancelError());
+        return new Promise((resolve, reject) => {
+            const entry = {
+                id: null,
+                wake: () => {
+                    _activeSleepTimers.delete(entry);
+                    if (isRunCancelled(runId)) reject(makeCancelError());
+                    else resolve();
+                }
+            };
+            entry.id = setTimeout(entry.wake, ms);
+            if (runId) _activeSleepTimers.add(entry);
+        });
+    }
     const rnd = (a, b) => a + Math.floor(Math.random() * (b - a));
     const log = (...a) => { try { console.log('[刷课]', ...a); } catch (e) {} };
 
@@ -176,32 +229,62 @@ function __TSH_NEW_ENGINE__() {
         } catch (e) {}
     }
 
-    // 跨域 POST（优先 GM_xmlhttpRequest 绕过 CORS，测试/无权限环境回退 fetch）
-    async function httpPost(url, headers, body, timeoutMs) {
+    // 跨域 POST（优先 GM_xmlhttpRequest 绕过 CORS，测试/无权限环境回退 fetch；支持 runId 取消）
+    async function httpPost(url, headers, body, timeoutMs, runId) {
+        throwIfCancelled(runId);
+        const runSig = getRunSignal(runId);
         if (typeof GM_xmlhttpRequest === 'function') {
             return new Promise((resolve, reject) => {
-                GM_xmlhttpRequest({
+                let req = null;
+                const onAbort = () => {
+                    try { if (req && typeof req.abort === 'function') req.abort(); } catch (e) {}
+                    reject(makeCancelError());
+                };
+                const cleanup = () => {
+                    if (runSig && typeof runSig.removeEventListener === 'function') {
+                        runSig.removeEventListener('abort', onAbort);
+                    }
+                };
+                if (runSig) {
+                    if (runSig.aborted) { reject(makeCancelError()); return; }
+                    if (typeof runSig.addEventListener === 'function') runSig.addEventListener('abort', onAbort, { once: true });
+                }
+                req = GM_xmlhttpRequest({
                     method: 'POST',
                     url,
                     headers,
                     data: body,
                     timeout: timeoutMs || 30000,
-                    onload: (r) => resolve({
-                        ok: r.status >= 200 && r.status < 300,
-                        status: r.status,
-                        text: async () => String(r.responseText || ''),
-                        json: async () => JSON.parse(r.responseText || '{}')
-                    }),
-                    onerror: () => reject(new Error('网络错误')),
-                    ontimeout: () => { const err = new Error('请求超时'); err.name = 'AbortError'; reject(err); }
+                    onload: (r) => {
+                        cleanup();
+                        if (isRunCancelled(runId)) { reject(makeCancelError()); return; }
+                        resolve({
+                            ok: r.status >= 200 && r.status < 300,
+                            status: r.status,
+                            text: async () => String(r.responseText || ''),
+                            json: async () => JSON.parse(r.responseText || '{}')
+                        });
+                    },
+                    onerror: () => { cleanup(); reject(isRunCancelled(runId) ? makeCancelError() : new Error('网络错误')); },
+                    ontimeout: () => { cleanup(); const err = new Error('请求超时'); err.name = 'AbortError'; reject(err); }
                 });
             });
         }
         const ctrl = new AbortController();
+        const onAbort = () => ctrl.abort();
+        if (runSig && typeof runSig.addEventListener === 'function') runSig.addEventListener('abort', onAbort, { once: true });
         const t = setTimeout(() => ctrl.abort(), timeoutMs || 30000);
         try {
-            return await fetch(url, { method: 'POST', headers, body, signal: ctrl.signal });
-        } finally { clearTimeout(t); }
+            const resp = await fetch(url, { method: 'POST', headers, body, signal: ctrl.signal });
+            throwIfCancelled(runId);
+            return resp;
+        } catch (e) {
+            if (isRunCancelled(runId)) throw makeCancelError();
+            throw e;
+        } finally {
+            clearTimeout(t);
+            if (runSig && typeof runSig.removeEventListener === 'function') runSig.removeEventListener('abort', onAbort);
+        }
     }
 
     // 派发完整鼠标序列（antd 组件监听 pointer/mouse 组合，顺序须与真实浏览器一致）
@@ -299,6 +382,7 @@ function __TSH_NEW_ENGINE__() {
 
     async function api(path, opts) {
         opts = opts || {};
+        throwIfCancelled(opts.runId);
         // 冷却期内不发请求（读接口豁免，避免正常浏览被阻断）
         if (isRateLimited() && opts.method && opts.method !== 'GET') {
             return { code: 429, message: '本地冷却中（剩余 ' + rateLimitRemainSec() + 's）', data: null, _localCooldown: true };
@@ -316,6 +400,8 @@ function __TSH_NEW_ENGINE__() {
 
         const init = { method: opts.method || 'GET', headers, credentials: 'omit' };
         if (opts.data !== undefined) init.body = JSON.stringify(opts.data);
+        const runSig = getRunSignal(opts.runId);
+        if (runSig) init.signal = runSig;
 
         let resp;
         const fullUrl = url + qs;
@@ -324,8 +410,10 @@ function __TSH_NEW_ENGINE__() {
             resp = await fetch(fullUrl, init);
         } catch (e) {
             _untrackOwnUrl(fullUrl);
+            if (isRunCancelled(opts.runId)) throw makeCancelError();
             return { code: -1, message: '网络错误：' + e.message, data: null };
         }
+        throwIfCancelled(opts.runId);
         // 限流（即使非 JSON 响应也进入冷却）
         if (resp.status === 429) {
             enterRateLimit();
@@ -377,18 +465,19 @@ function __TSH_NEW_ENGINE__() {
     }
 
     // --- 内容与题目 ---
-    const apiGetContent = (bizId, catalogId, contentType) =>
-        api('/textbook/course/' + bizId + '/content/' + catalogId + '/list', { params: { content_type: contentType } });
+    const apiGetContent = (bizId, catalogId, contentType, runId) =>
+        api('/textbook/course/' + bizId + '/content/' + catalogId + '/list', { params: { content_type: contentType }, runId });
 
-    const apiGetExercise = (contentId, contentType, bizId, userId) =>
+    const apiGetExercise = (contentId, contentType, bizId, userId, runId) =>
         api('/question/echo/content/' + contentId + '/answer', {
-            params: { content_type: contentType, biz_id: bizId, user_id: userId || undefined }
+            params: { content_type: contentType, biz_id: bizId, user_id: userId || undefined },
+            runId
         });
 
-    const apiSubmitAnswer = (payload) => api('/question/submit/answer', { method: 'POST', data: payload });
+    const apiSubmitAnswer = (payload, runId) => api('/question/submit/answer', { method: 'POST', data: payload, runId });
 
-    const apiMarkContentDone = (courseId, catalogId, contentId) =>
-        api('/user/study/course/content/record', { method: 'POST', data: { courseId, catalogId, contentId } });
+    const apiMarkContentDone = (courseId, catalogId, contentId, runId) =>
+        api('/user/study/course/content/record', { method: 'POST', data: { courseId, catalogId, contentId }, runId });
 
     const apiSaveStudyTime = (bizId, contentType, catalogId) =>
         api('/user/study/time/record', { method: 'POST', data: { bizId, contentType, catalogId } });
@@ -436,6 +525,38 @@ function __TSH_NEW_ENGINE__() {
         if (n <= 0) _ownApiUrls.delete(fullUrl);
         else _ownApiUrls.set(fullUrl, n);
     }
+    function routeKeyOf(r) {
+        if (!r || !r.bizId || !r.contentId) return '';
+        return String(r.bizId) + '|' + String(r.contentType || '') + '|' + String(r.contentId);
+    }
+
+    function clearExerciseCache(reason, detail) {
+        if (currentResp || currentRespKey) {
+            log(reason || '已清空过期题目缓存', detail || { prev: currentRespKey });
+        }
+        currentResp = null;
+        currentRespKey = '';
+        currentRespRoute = null;
+        lastAnswerMap = new Map();
+    }
+
+    function isRouteStill(expectedRoute) {
+        const nowKey = routeKeyOf(parseReaderRoute());
+        const expKey = routeKeyOf(expectedRoute);
+        if (!nowKey) return false;
+        if (expKey && nowKey !== expKey) return false;
+        if (currentRespKey && nowKey !== currentRespKey) return false;
+        return true;
+    }
+
+    function assertRouteMatches(expectedRoute, label) {
+        if (isRouteStill(expectedRoute)) return true;
+        const msg = '检测到页面章节已切换，已中止' + (label || '操作') + '以防数据错配';
+        log(msg, { expected: routeKeyOf(expectedRoute), cached: currentRespKey, current: routeKeyOf(parseReaderRoute()) });
+        status(msg);
+        return false;
+    }
+
     function syncObservedRoute() {
         try {
             if (typeof performance === 'undefined' || typeof performance.getEntriesByType !== 'function') return;
@@ -449,7 +570,16 @@ function __TSH_NEW_ENGINE__() {
                     continue;
                 }
                 const mc = name.match(/\/question\/echo\/content\/(\d+)\/answer/);
-                if (mc) _observedContentId = toSafeId(mc[1]);
+                if (mc) {
+                    const nextId = toSafeId(mc[1]);
+                    if (nextId !== null && String(nextId) !== String(_observedContentId)) {
+                        const prevId = _observedContentId !== null ? _observedContentId : (currentRespRoute && currentRespRoute.contentId);
+                        _observedContentId = nextId;
+                        if (prevId !== null && prevId !== undefined && String(prevId) !== String(nextId)) {
+                            clearExerciseCache('检测到 SPA 切换章节，已废弃旧题目缓存', { from: prevId, to: nextId });
+                        }
+                    }
+                }
             }
             _perfScannedIdx = entries.length;
         } catch (e) {}
@@ -535,7 +665,8 @@ function __TSH_NEW_ENGINE__() {
     let coursePolicy = null;
 
     // 拉取并缓存当前课程的判分策略
-    async function loadCoursePolicy(force) {
+    async function loadCoursePolicy(force, runId) {
+        throwIfCancelled(runId);
         const r = parseReaderRoute();
         if (!r) return null;
         const key = r.bizId + '|' + r.contentType;
@@ -546,6 +677,7 @@ function __TSH_NEW_ENGINE__() {
         }
 
         const resp = await apiGetCourseDetail(r.bizId);
+        throwIfCancelled(runId);
         if (!resp || resp.code !== 200 || !resp.data) {
             coursePolicy = { key: key, loaded: false, error: (resp && resp.message) || '未知错误' };
             return coursePolicy;
@@ -921,7 +1053,8 @@ function __TSH_NEW_ENGINE__() {
         return 16384;
     }
 
-    async function aiAsk(prompt) {
+    async function aiAsk(prompt, runId) {
+        throwIfCancelled(runId);
         if (!aiEnabled()) return null;
         const fmt = aiFormat();
         const url = aiEndpoint();
@@ -957,7 +1090,8 @@ function __TSH_NEW_ENGINE__() {
                     max_tokens: aiMaxTokens()
                 };
             }
-            const resp = await httpPost(url, headers, JSON.stringify(body), 90000);
+            const resp = await httpPost(url, headers, JSON.stringify(body), 90000, runId);
+            throwIfCancelled(runId);
             if (!resp.ok) {
                 let detail = '';
                 try { detail = (await resp.text()).slice(0, 160); } catch (e) {}
@@ -980,6 +1114,7 @@ function __TSH_NEW_ENGINE__() {
             }
             return typeof c === 'string' && c.trim() ? c.trim() : null;
         } catch (e) {
+            if (isCancelError(e) || isRunCancelled(runId)) throw makeCancelError();
             const msg = e && e.message ? String(e.message) : '';
             log('AI 请求异常', msg || e);
             const label = e && e.name === 'AbortError' ? '超时' : (/^HTTP\s+\d+/.test(msg) ? msg.slice(0, 60) : '网络');
@@ -1253,7 +1388,9 @@ function __TSH_NEW_ENGINE__() {
     }
 
     // 对给定题目逐题调用 AI 并写入 DOM（支持组合题展开为子题）
-    async function fillByAI(questions) {
+    async function fillByAI(questions, runId, expectedRoute) {
+        throwIfCancelled(runId);
+        if (currentRespKey && !assertRouteMatches(expectedRoute, 'AI 补答')) return { filled: 0, total: 0, failed: ['章节已切换'] };
         const list = (currentResp && currentResp.questionVOList) || [];
         const wantedLeaves = flattenLeafQuestions(questions);
         if (!wantedLeaves.length) return { filled: 0, total: 0, failed: [] };
@@ -1265,23 +1402,26 @@ function __TSH_NEW_ENGINE__() {
         let filled = 0;
         const failed = [];
         for (const q of wantedLeaves) {
+            throwIfCancelled(runId);
             const card = cardById.get(String(q.id)) || null;
             if (!card) { failed.push(q.type + '#' + q.id + '（未找到题卡）'); continue; }
 
             const prompt = buildAIPrompt(q);
             if (!prompt) { failed.push(q.type + '#' + q.id + '（题型暂未支持）'); continue; }
 
-            const reply = await aiAsk(prompt);
+            const reply = await aiAsk(prompt, runId);
+            throwIfCancelled(runId);
             if (!reply) { failed.push(q.type + '#' + q.id + '（AI 无响应）'); continue; }
 
             const value = aiAnswerToValue(reply, q);
             if (value === null) { failed.push(q.type + '#' + q.id + '（答案解析失败）'); continue; }
 
             const ok = (q.type === TYPE.DROP_PARA || q.type === TYPE.DROP_IMG)
-                ? await applyDropdownAnswer(card, value)
-                : (q.type === TYPE.MULTIPLE ? await applyMultipleAnswer(card, value) : applyAnswer(card, q.type, value));
+                ? await applyDropdownAnswer(card, value, runId)
+                : (q.type === TYPE.MULTIPLE ? await applyMultipleAnswer(card, value, runId) : applyAnswer(card, q.type, value));
+            throwIfCancelled(runId);
             if (ok) { markAnswered(q, value, card); filled++; } else failed.push(q.type + '#' + q.id + '（写入失败）');
-            await sleep(rnd(400, 900));   // 控制节奏，避免触发站点限流
+            await sleep(rnd(400, 900), runId);   // 控制节奏，避免触发站点限流
         }
         return { filled, total: wantedLeaves.length, failed };
     }
@@ -1297,7 +1437,8 @@ function __TSH_NEW_ENGINE__() {
     // 因此 URL 变化**不能**作为翻页判据，只能靠页面内容签名与分页计数文本。
     //
     // 另：右按钮在下一条目 lock 为真时 `disabled`（闯关模式未达标），此时视为无法前进。
-    async function clickPagination(dir) {
+    async function clickPagination(dir, runId) {
+        throwIfCancelled(runId);
         const btns = $(SEL.paginationBtn);
         if (!btns.length) return false;
 
@@ -1322,7 +1463,7 @@ function __TSH_NEW_ENGINE__() {
         clickSeq(target);
 
         for (let i = 0; i < 30; i++) {
-            await sleep(200);
+            await sleep(200, runId);
             // 判据 1：分页计数文本变化（如 "3/42" → "4/42"）—— 最直接、最可靠
             const c = paginationCounter();
             if (c && c !== beforeCounter) return true;
@@ -1394,6 +1535,8 @@ function __TSH_NEW_ENGINE__() {
 
     let lastAnswerMap = new Map();  // 最近一次取题拿到的标准答案
     let currentResp = null;         // 最近一次取题响应
+    let currentRespKey = '';        // currentResp 所属章节的 bizId|contentType|contentId
+    let currentRespRoute = null;    // 拉取 currentResp 时的路由快照
 
     // 复刻站点 T()/E()：把 questionAnswerItemVOList 合并进 questionVOList 元素。
     //
@@ -1424,14 +1567,25 @@ function __TSH_NEW_ENGINE__() {
     }
 
     // 拉取当前章节题目（含标准答案）
-    async function loadCurrentExercise() {
+    async function loadCurrentExercise(runId) {
+        throwIfCancelled(runId);
         const r = parseReaderRoute();
         if (!r || !r.contentId) return null;
-        const resp = await apiGetExercise(r.contentId, r.contentType, r.bizId, null);
+        const reqKey = routeKeyOf(r);
+        const resp = await apiGetExercise(r.contentId, r.contentType, r.bizId, null, runId);
+        throwIfCancelled(runId);
+        // 异步返回后再次核对当前路由，防止章节 A 的旧响应写入章节 B
+        const nowKey = routeKeyOf(parseReaderRoute());
+        if (nowKey !== reqKey) {
+            log('废弃过期取题响应（路由已切换）', { expected: reqKey, current: nowKey });
+            return null;
+        }
         if (!resp || resp.code !== 200 || !resp.data) {
             // 601 = 非习题项（文本/图片/音频等阅读块），视为无题页直接跳过，不计入取题失败
             if (resp && resp.code === 601) {
                 currentResp = { questionVOList: [], questionAnswerItemVOList: [], answerCount: 0 };
+                currentRespKey = reqKey;
+                currentRespRoute = r;
                 lastAnswerMap = new Map();
                 return currentResp;
             }
@@ -1440,6 +1594,8 @@ function __TSH_NEW_ENGINE__() {
         }
         mergeAnswerItems(resp.data);        // ← 先合并，hasUserAnswer() 才能正确判断
         currentResp = resp.data;
+        currentRespKey = reqKey;
+        currentRespRoute = r;
         lastAnswerMap = buildAnswerMap(resp.data);
         const n = (resp.data.questionVOList || []).length;
         const k = lastAnswerMap.size;
@@ -1543,7 +1699,9 @@ function __TSH_NEW_ENGINE__() {
     }
 
     // 用标准答案填充当前页面所有题卡（支持组合题递归子题）
-    async function fillByAnswerMap() {
+    async function fillByAnswerMap(runId, expectedRoute) {
+        throwIfCancelled(runId);
+        if (currentRespKey && !assertRouteMatches(expectedRoute, '回填答案')) return { filled: 0, total: 0 };
         const list = (currentResp && currentResp.questionVOList) || [];
         const pairs = getQuestionCardPairs(list);
         if (!pairs.length) return { filled: 0, total: 0 };
@@ -1551,6 +1709,7 @@ function __TSH_NEW_ENGINE__() {
 
         let filled = 0;
         for (let i = 0; i < pairs.length; i++) {
+            throwIfCancelled(runId);
             const { q, card } = pairs[i];
             if (!q || !card) continue;
 
@@ -1563,10 +1722,11 @@ function __TSH_NEW_ENGINE__() {
             if (value === null || value === undefined) continue;
 
             const ok = (type === TYPE.DROP_PARA || type === TYPE.DROP_IMG)
-                ? await applyDropdownAnswer(card, value)
-                : (type === TYPE.MULTIPLE ? await applyMultipleAnswer(card, value) : applyAnswer(card, type, value));
+                ? await applyDropdownAnswer(card, value, runId)
+                : (type === TYPE.MULTIPLE ? await applyMultipleAnswer(card, value, runId) : applyAnswer(card, type, value));
+            throwIfCancelled(runId);
             if (ok) { markAnswered(q, value, card); filled++; }
-            await sleep(rnd(120, 260));
+            await sleep(rnd(120, 260), runId);
         }
         return { filled, total: pairs.length };
     }
@@ -1892,21 +2052,24 @@ function __TSH_NEW_ENGINE__() {
         return null;
     }
 
-    async function applyDropdownAnswer(card, value) {
+    async function applyDropdownAnswer(card, value, runId) {
+        throwIfCancelled(runId);
         try {
             const selects = $('.ant-select', card);
             if (!selects.length) return false;
             const arr = Array.isArray(value) ? value : [value];
             let any = false;
             for (let i = 0; i < selects.length; i++) {
+                throwIfCancelled(runId);
                 if (arr[i] === undefined || arr[i] === null) continue;
                 clickSeq(selects[i]);
-                await sleep(120);
+                await sleep(120, runId);
                 const opt = resolveDropdownOption(findVisibleDropdownOptions(), arr[i], card);
-                if (opt) { clickSeq(opt); any = true; await sleep(80); }
+                if (opt) { clickSeq(opt); any = true; await sleep(80, runId); }
             }
             return any;
         } catch (e) {
+            if (isCancelError(e)) throw e;
             log('下拉作答失败', e);
             return false;
         }
@@ -1914,13 +2077,15 @@ function __TSH_NEW_ENGINE__() {
 
     // 多选题异步逐项点击：Ant Design Vue 的 CheckboxGroup 在同一 tick 内连续点击多个选项时，
     // 每次 onChange 会读到尚未刷新的旧 modelValue，导致只有最后一个选项生效（如只勾上 L）。
-    async function applyMultipleAnswer(card, value) {
+    async function applyMultipleAnswer(card, value, runId) {
+        throwIfCancelled(runId);
         try {
             const opts = getOptions(card);
             const idxs = resolveOptionIndexes(card, value, opts);
             if (!opts.length || !idxs.length) return false;
             let any = false;
             for (let i = 0; i < opts.length; i++) {
+                throwIfCancelled(runId);
                 const opt = opts[i];
                 const shouldCheck = idxs.indexOf(i) >= 0;
                 const inp = opt.tagName === 'INPUT' ? opt : $1('input', opt);
@@ -1934,7 +2099,7 @@ function __TSH_NEW_ENGINE__() {
                     if (isChecked !== shouldCheck) {
                         if (selectOption(opt)) {
                             any = true;
-                            await sleep(70); // 等待 Vue 刷新 CheckboxGroup 的 v-model
+                            await sleep(70, runId); // 等待 Vue 刷新 CheckboxGroup 的 v-model
                         }
                     } else if (shouldCheck) {
                         any = true;
@@ -1942,12 +2107,13 @@ function __TSH_NEW_ENGINE__() {
                 } else if (shouldCheck) {
                     if (selectOption(opt)) {
                         any = true;
-                        await sleep(70);
+                        await sleep(70, runId);
                     }
                 }
             }
             return any;
         } catch (e) {
+            if (isCancelError(e)) throw e;
             log('多选作答失败', e);
             return false;
         }
@@ -2108,18 +2274,132 @@ function __TSH_NEW_ENGINE__() {
     }
 
     // 提交：优先走页面真实按钮（保证站点状态机同步），失败则回退到直接调接口
-    async function submitAnswers() {
+    function _getSubmitPerfEntries() {
+        try {
+            if (typeof performance === 'undefined' || typeof performance.getEntriesByType !== 'function') return [];
+            return (performance.getEntriesByType('resource') || []).filter(e => e && e.name && /\/question\/submit\/answer/.test(String(e.name)));
+        } catch (e) { return []; }
+    }
+
+    function _firstVisibleText(sel) {
+        const els = $(sel).filter(isElementVisible);
+        for (const el of els) {
+            const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
+            if (t) return t;
+        }
+        return '';
+    }
+
+    // 等待点击 Submit 后的可观测结果，区分：confirmed / failed / pending_confirm / unknown
+    async function waitForSubmitOutcome(runId, expectedRoute, baseline) {
+        const MAX_TICKS = 32; // 32 * 250ms = 8s
+        let sawSubmitPerf = false;
+        let perfGraceTicks = 0;
+
+        for (let i = 0; i < MAX_TICKS; i++) {
+            await sleep(250, runId);
+            if (isRateLimited()) {
+                return { ok: false, status: 'failed', reason: '触发限流冷却' };
+            }
+            if (!isRouteStill(expectedRoute)) {
+                return { ok: false, status: 'failed', reason: '提交期间页面章节已切换' };
+            }
+
+            // 1) 前端校验拦截 / 错误提示 toast
+            const errTxt = _firstVisibleText('.ant-message-error, .ant-message-warning, .ant-notification-notice-error');
+            if (errTxt && errTxt !== baseline.errTxt && /请完成|未完成|失败|错误|异常|繁忙|频繁|请先|不能为空|无效|拒绝/.test(errTxt)) {
+                return { ok: false, status: 'failed', reason: errTxt.slice(0, 60) };
+            }
+
+            // 2) 二次确认弹窗
+            const confirmModals = $('.ant-modal-confirm').filter(isElementVisible);
+            if (confirmModals.length > baseline.confirmCount) {
+                return { ok: false, status: 'pending_confirm', reason: '页面弹出二次确认框，等待用户确认' };
+            }
+
+            // 3) 明确成功状态转换：Retry 按钮新出现（且 Submit 消失）
+            const hasRetryNow = !!findRetryButton();
+            const hasSubmitNow = !!findSubmitButton();
+            if (!baseline.hadRetry && hasRetryNow && !hasSubmitNow) {
+                return { ok: true, status: 'confirmed', reason: '按钮已切换为 Retry' };
+            }
+
+            // 4) 填空由作答态 -do 转为查看态 -done
+            const scope = getActivePreviewRoot();
+            const doneCountNow = $('.zty-exercise-item-fill-blank-done', scope).length;
+            if (doneCountNow > baseline.doneCount) {
+                return { ok: true, status: 'confirmed', reason: '填空已转为查看态' };
+            }
+
+            // 5) 单选/复选由可编辑全部变为禁用（进入查看态）
+            if (baseline.enabledInputCount > 0) {
+                const inputs = $('.ant-radio-wrapper input, .ant-checkbox-wrapper input, .option-content input', scope);
+                if (inputs.length > 0 && inputs.every(inp => inp.disabled)) {
+                    return { ok: true, status: 'confirmed', reason: '选项已锁定为查看态' };
+                }
+            }
+
+            // 6) 明确成功提示 toast
+            const okTxt = _firstVisibleText('.ant-message-success, .ant-notification-notice-success');
+            if (okTxt && okTxt !== baseline.okTxt && /提交成功|保存成功|作答成功/.test(okTxt)) {
+                return { ok: true, status: 'confirmed', reason: okTxt.slice(0, 60) };
+            }
+
+            // 7) 辅助观察网络层 /question/submit/answer（HTTP >= 400 明确判失败；否则等 DOM 刷新宽限 2 轮）
+            const perfNow = _getSubmitPerfEntries();
+            if (perfNow.length > baseline.submitPerfCount) {
+                const newest = perfNow[perfNow.length - 1];
+                if (newest && typeof newest.responseStatus === 'number' && newest.responseStatus >= 400) {
+                    return { ok: false, status: 'failed', reason: 'HTTP ' + newest.responseStatus };
+                }
+                if (!sawSubmitPerf) { sawSubmitPerf = true; perfGraceTicks = 0; }
+                else perfGraceTicks++;
+                if (perfGraceTicks >= 2 && !hasSubmitNow) {
+                    return { ok: true, status: 'confirmed', reason: '提交请求完成且 Submit 按钮已消失' };
+                }
+            }
+        }
+        return { ok: false, status: 'unknown', reason: '超时未检测到提交成功或页面状态变化' };
+    }
+
+    // 提交（详细版）：返回 { ok, status: 'confirmed' | 'pending_confirm' | 'failed' | 'unknown', reason }
+    async function submitAnswersDetailed(runId, expectedRoute) {
+        throwIfCancelled(runId);
+        if (!assertRouteMatches(expectedRoute, '提交')) {
+            return { ok: false, status: 'failed', reason: '页面章节已切换' };
+        }
         const btn = findSubmitButton();
         if (btn && !btn.disabled) {
+            const scope = getActivePreviewRoot();
+            const baseline = {
+                hadRetry: !!findRetryButton(),
+                doneCount: $('.zty-exercise-item-fill-blank-done', scope).length,
+                enabledInputCount: $('.ant-radio-wrapper input, .ant-checkbox-wrapper input, .option-content input', scope)
+                    .filter(inp => !inp.disabled).length,
+                confirmCount: $('.ant-modal-confirm').filter(isElementVisible).length,
+                errTxt: _firstVisibleText('.ant-message-error, .ant-message-warning, .ant-notification-notice-error'),
+                okTxt: _firstVisibleText('.ant-message-success, .ant-notification-notice-success'),
+                submitPerfCount: _getSubmitPerfEntries().length
+            };
+            status('已触发提交，等待页面确认...');
             clickSeq(btn);
-            await sleep(rnd(900, 1500));
-            return true;
+            const outcome = await waitForSubmitOutcome(runId, expectedRoute, baseline);
+            log('提交结果', outcome);
+            if (!outcome.ok) {
+                if (outcome.status === 'pending_confirm') status('等待确认：' + outcome.reason);
+                else if (outcome.status === 'unknown') status('提交结果未知：' + outcome.reason);
+                else status('提交失败：' + outcome.reason);
+            }
+            return outcome;
         }
-        // 无按钮（可能未答完/已提交）：尝试直接调接口
+        // 无按钮（可能未答完/已提交）：尝试直接调接口（严格校验 currentResp 归属）
         const r = parseReaderRoute();
-        if (!r || !r.contentId || !currentResp) return false;
+        if (!r || !r.contentId || !currentResp || !currentRespKey || currentRespKey !== routeKeyOf(r)) {
+            status('无法确认题目数据归属，已中止接口提交');
+            return { ok: false, status: 'failed', reason: '无法确认题目数据归属' };
+        }
         const qs = currentResp.questionVOList || [];
-        if (!qs.length) return false;
+        if (!qs.length) return { ok: false, status: 'failed', reason: '无题目可提交' };
         const map = new Map();
         // 优先取叶子题的 doRecord（包含刚刚填充的作答，含组合题子题），再退回 answerItem。
         // 顺序不能反 —— 否则刚填的内容会被服务端的旧值盖掉。
@@ -2135,15 +2415,25 @@ function __TSH_NEW_ENGINE__() {
         });
         const questionItemList = flattenForSubmit(qs, map);
         const payload = { bizId: r.bizId, contentType: r.contentType, catalogId: r.catalogId, contentId: r.contentId, questionItemList };
-        const resp = await apiSubmitAnswer(payload);
+        throwIfCancelled(runId);
+        const resp = await apiSubmitAnswer(payload, runId);
+        throwIfCancelled(runId);
         if (resp && resp.code === 200) {
             currentResp.questionAnswerItemVOList = resp.data || currentResp.questionAnswerItemVOList;
             lastAnswerMap = buildAnswerMap(currentResp);
-            await apiMarkContentDone(r.bizId, r.catalogId, r.contentId);
-            return true;
+            await apiMarkContentDone(r.bizId, r.catalogId, r.contentId, runId);
+            throwIfCancelled(runId);
+            return { ok: true, status: 'confirmed', reason: '接口返回 200' };
         }
-        status('提交失败：' + (resp && resp.message ? resp.message : '未知'));
-        return false;
+        const msg = resp && resp.message ? resp.message : '未知';
+        status('提交失败：' + msg);
+        return { ok: false, status: 'failed', reason: msg };
+    }
+
+    // 兼容布尔返回值接口（仅在已确认成功时返回 true）
+    async function submitAnswers(runId, expectedRoute) {
+        const res = await submitAnswersDetailed(runId, expectedRoute);
+        return !!res.ok;
     }
 
     // 展平组合题（复刻站点 le() 行为）
@@ -2272,7 +2562,8 @@ function __TSH_NEW_ENGINE__() {
     // 查看态下题卡没有可写的作答元素，直接填答案会「写入 0 个空」而静默失败，
     // 随后提交的仍是上一轮的旧答案 —— 表现为「拿到了服务端标准答案却拿不到分」。
     // 必须先点 Retry 回到作答态。
-    async function ensureEditableState() {
+    async function ensureEditableState(runId) {
+        throwIfCancelled(runId);
         const hasEditable = () => {
             const scope = getActivePreviewRoot();
             if ($1('.zty-exercise-item-fill-blank-do, .drag-drop-container, [contenteditable="true"]', scope)) return true;
@@ -2290,8 +2581,9 @@ function __TSH_NEW_ENGINE__() {
             return true;                       // 已有可写作答元素且非查看态
         }
         if (!retry || retry.disabled) return hasEditable();
+        throwIfCancelled(runId);
         clickSeq(retry);
-        await sleep(rnd(1500, 2600));
+        await sleep(rnd(1500, 2600), runId);
         return hasEditable();
     }
 
@@ -2337,7 +2629,8 @@ function __TSH_NEW_ENGINE__() {
     }
 
     // 循环：填占位 → 提交 → 重新取题 → 直到服务端下发答案 → 填正确答案 → 再提交一次
-    async function retryUntilAnswer(route, questions, threshold) {
+    async function retryUntilAnswer(route, questions, threshold, runId) {
+        throwIfCancelled(runId);
         if (!Number.isFinite(threshold)) return false;
         const maxCalls = threshold + 3;
 
@@ -2354,6 +2647,8 @@ function __TSH_NEW_ENGINE__() {
         }
 
         for (let calls = 0; calls < maxCalls; calls++) {
+            throwIfCancelled(runId);
+            if (!assertRouteMatches(route, '试错轮询')) return false;
             // 每轮从最新 currentResp 重算题目列表，避免 loadCurrentExercise 替换后引用过期对象
             const curQs = (currentResp && currentResp.questionVOList) || questions;
             const leafQs = flattenLeafQuestions(curQs);
@@ -2387,31 +2682,35 @@ function __TSH_NEW_ENGINE__() {
 
             if (!missing.length) {
                 // 答案已齐 → 先回到作答态（查看态下无法写入），再填入并提交
-                if (!(await ensureEditableState())) {
+                if (!(await ensureEditableState(runId))) {
                     log('无法进入作答态，放弃回填');
                     return false;
                 }
-                const r = await fillByAnswerMap();
+                const r = await fillByAnswerMap(runId);
                 log('试错取得答案，回填', r);
                 if (!r.filled) return false;
                 // 若混合节里还有未答的可填主观题（如未开 AI），补齐占位以免被空提交门禁拦下
                 const latestQs = (currentResp && currentResp.questionVOList) || questions;
+                throwIfCancelled(runId);
                 fillRemainingPlaceholders(latestQs);
-                await sleep(rnd(400, 800));
+                await sleep(rnd(400, 800), runId);
                 if (flattenLeafQuestions(latestQs).filter(q => !hasUserAnswer(q)).length) return false;
-                return await submitAnswers();
+                if (!assertRouteMatches(route, '回填提交')) return false;
+                return await submitAnswers(runId, route);
             }
 
             // 若当前处于查看态（显示 Retry 且无 Submit），先点 Retry 回到作答态再填占位，
             // 避免先发一次必然被服务端拒绝的 apiSubmitAnswer 导致“服务器错误提交失败”
             const inViewState = !!findRetryButton() && !findSubmitButton();
             if (inViewState) {
-                if (!(await ensureEditableState())) {
+                if (!(await ensureEditableState(runId))) {
                     log('试错前无法进入作答态，停止轮询');
                     return false;
                 }
+                throwIfCancelled(runId);
                 if (!fillRemainingPlaceholders((currentResp && currentResp.questionVOList) || curQs, true)) return false;
             } else {
+                throwIfCancelled(runId);
                 if (!fillRemainingPlaceholders(curQs)) return false;
             }
             const stillEmpty = leafQs.filter(q => !hasUserAnswer(q));
@@ -2420,21 +2719,23 @@ function __TSH_NEW_ENGINE__() {
                 return false;
             }
 
-            await sleep(rnd(600, 1200));                          // 节流：站点无退避，必须自控节奏
-            let ok = await submitAnswers();
+            await sleep(rnd(600, 1200), runId);                   // 节流：站点无退避，必须自控节奏
+            let ok = await submitAnswers(runId, route);
             if (!ok && !inViewState && findRetryButton()) {
                 log('直接提交失败，尝试点 Retry 后再试错提交');
-                if (await ensureEditableState()) {
+                if (await ensureEditableState(runId)) {
+                    throwIfCancelled(runId);
                     fillRemainingPlaceholders((currentResp && currentResp.questionVOList) || curQs, true);
-                    await sleep(rnd(400, 800));
-                    ok = await submitAnswers();
+                    await sleep(rnd(400, 800), runId);
+                    ok = await submitAnswers(runId, route);
                 }
             }
             if (!ok) return false;
+            throwIfCancelled(runId);
             status('试错取答案 第 ' + (calls + 1) + '/' + maxCalls + ' 次（服务端在答错 ' + threshold + ' 次后下发答案）');
 
-            await sleep(rnd(1600, 2800));
-            if (!(await loadCurrentExercise())) return false;     // 重新取题，看答案是否已下发
+            await sleep(rnd(1600, 2800), runId);
+            if (!(await loadCurrentExercise(runId))) return false; // 重新取题，看答案是否已下发
         }
         return false;
     }
@@ -2666,11 +2967,14 @@ function __TSH_NEW_ENGINE__() {
         } catch (e) { return null; }
     }
 
-    function setAutoRun(v) {
+    function setAutoRun(v, runId) {
+        // 只有当前有效任务（或外部无 runId 调用）才允许写入持久化运行状态，防止旧任务在 stopRun 后复活
+        if (runId && isRunCancelled(runId)) return false;
         try {
             if (v) localStorage.setItem(AUTO_RUN_KEY, JSON.stringify(v));
             else localStorage.removeItem(AUTO_RUN_KEY);
-        } catch (e) {}
+            return true;
+        } catch (e) { return false; }
     }
 
     // 当前页面对应的 bizId（课程 id）。
@@ -2741,10 +3045,13 @@ function __TSH_NEW_ENGINE__() {
     // 找到下一个待处理的内容项：返回 { catalogId, contentId }，全部完成则返回 null
     // ignoreProgress=true 时无视目录 progress=100 过滤，仅按 doneSet 跳过本轮已处理项
     // anchor={ catalogId, contentId } 指定起始位置，只向后遍历，避免从中间启动时跳回开头
-    async function findNextTarget(courseId, doneSet, ignoreProgress, anchor) {
+    async function findNextTarget(courseId, doneSet, ignoreProgress, anchor, runId) {
+        throwIfCancelled(runId);
         const cat = await api('/course/' + courseId + '/catalog/list/with/progress', {
-            params: { user_id: 0, type: 0 }
+            params: { user_id: 0, type: 0 },
+            runId
         });
+        throwIfCancelled(runId);
         if (!cat || cat.code !== 200) return { error: cat && cat.message ? cat.message : '目录获取失败' };
 
         // 扁平化出「叶子节点」，保持目录顺序；同时记录每个节点（含父节点）对应的首个叶子下标与末端叶子下标
@@ -2795,6 +3102,7 @@ function __TSH_NEW_ENGINE__() {
 
         // 逐个目标目录找它的内容项，跳过已处理过的 contentId
         for (let i = 0; i < targets.length; i++) {
+            throwIfCancelled(runId);
             const node = targets[i];
             if (isRateLimited()) return { error: '触发限流冷却中' };
             if (needPassContent && i > 0 && i % 10 === 0) {
@@ -2804,7 +3112,8 @@ function __TSH_NEW_ENGINE__() {
             if (needPassContent && anchorLeafSet.size > 0 && !anchorLeafSet.has(String(node.id))) {
                 needPassContent = false;
             }
-            const c = await apiGetContent(courseId, node.id, CT.STUDENT_COURSE);
+            const c = await apiGetContent(courseId, node.id, CT.STUDENT_COURSE, runId);
+            throwIfCancelled(runId);
             if (!c || c.code !== 200) continue;
             let list = Array.isArray(c.data) ? c.data : (c.data && c.data.list) || [];
             if (needPassContent) {
@@ -2821,13 +3130,14 @@ function __TSH_NEW_ENGINE__() {
             }
             const next = list.find(x => x && x.id && !doneSet.has(String(x.id)));
             if (next) return { catalogId: node.id, contentId: next.id, title: node.title || '', type: next.type };
-            await sleep(rnd(100, 200));
+            await sleep(rnd(100, 200), runId);
         }
         return null;
     }
 
     // 跳到某个内容项的阅读器页（保留当前路由的 student_course / public_course 段）
-    function gotoContent(courseId, catalogId, contentId) {
+    function gotoContent(courseId, catalogId, contentId, runId) {
+        throwIfCancelled(runId);
         const r = parseReaderRoute();
         const seg = (r && r.type) ? r.type : 'student_course';
         const url = location.origin + '/course_center/reader/' + seg + '/' + courseId
@@ -2836,72 +3146,77 @@ function __TSH_NEW_ENGINE__() {
     }
 
     // 处理完当前节后推进到下一节；由 doOneRound 尾部调用
-    async function autoAdvance(_depth) {
+    async function autoAdvance(_depth, runId) {
+        throwIfCancelled(runId);
         const depth = _depth || 0;
         const st = getAutoRun();
         if (!st || !st.active) return false;
         const courseId = st.courseId || currentCourseId();
-        if (!courseId) { stopRun('自动刷课：无法确定课程，已停止'); return false; }
+        if (!courseId) { stopRun('自动刷课：无法确定课程，已停止', runId); return false; }
 
         const r = parseReaderRoute();
         if (r && r.contentId) st.done = Array.from(new Set((st.done || []).concat([String(r.contentId)])));
         st.courseId = courseId;
-        setAutoRun(st);
+        throwIfCancelled(runId);
+        setAutoRun(st, runId);
 
         const doneSet = new Set((st.done || []).map(String));
         const ignoreProgress = st.ignoreProgress !== undefined ? !!st.ignoreProgress : getIgnoreProgress();
         const anchor = (st.startCatalogId || st.startContentId) ? { catalogId: st.startCatalogId, contentId: st.startContentId } : null;
-        const next = await findNextTarget(courseId, doneSet, ignoreProgress, anchor);
+        const next = await findNextTarget(courseId, doneSet, ignoreProgress, anchor, runId);
+        throwIfCancelled(runId);
         if (!running || !(getAutoRun() || {}).active) return false;
 
-        if (next && next.error) { stopRun('自动刷课：' + next.error + '，已停止'); return false; }
+        if (next && next.error) { stopRun('自动刷课：' + next.error + '，已停止', runId); return false; }
         if (!next) {
             status('★ 自动刷课完成：该课程已无未完成内容（共处理 ' + doneSet.size + ' 项）');
-            stopRun('全部完成');
+            stopRun('全部完成', runId);
             return false;
         }
         const targetKey = next.catalogId + ':' + next.contentId;
         if (st.lastTarget === targetKey || String(next.contentId) === String(r && r.contentId)) {
-            // 上次跳去 targetKey 后仍停在原页（可能被站点重定向回原页/锁定/非独立页）：
-            // 把无法停留的目标记入 done 跳过，并优先尝试页面内翻页按钮，避免原地死等
             st.stuck = (st.stuck || 0) + 1;
             if (next.contentId) st.done = Array.from(new Set((st.done || []).concat([String(next.contentId)])));
-            setAutoRun(st);
+            setAutoRun(st, runId);
             log('跳转目标未生效，跳过该项', { targetKey, current: r && r.contentId, stuck: st.stuck });
-            if (st.stuck >= 5) { stopRun('自动刷课：连续多次未见推进，已停止'); return false; }
+            if (st.stuck >= 5) { stopRun('自动刷课：连续多次未见推进，已停止', runId); return false; }
             status('目标 ' + next.contentId + ' 跳转未生效，已跳过并查找下一项...');
-            return autoAdvance(depth + 1);
+            return autoAdvance(depth + 1, runId);
         }
         // 非习题项（type !== 14，如文本/音频/图片头）直接调接口标为完成并跳过，避免为同章不同 contentId 多刷新一次整页
         if (next.type !== undefined && next.type !== null && Number(next.type) !== 14 && depth < 30) {
-            if (next.catalogId) await apiMarkContentDone(courseId, next.catalogId, next.contentId);
+            if (next.catalogId) await apiMarkContentDone(courseId, next.catalogId, next.contentId, runId);
+            throwIfCancelled(runId);
+            if (!(getAutoRun() || {}).active) return false;
             st.done = Array.from(new Set((st.done || []).concat([String(next.contentId)])));
             st.startCatalogId = next.catalogId;
             st.startContentId = null;
-            setAutoRun(st);
+            setAutoRun(st, runId);
             log('跳过非习题项（免整页刷新）', { catalogId: next.catalogId, contentId: next.contentId, type: next.type });
-            await sleep(rnd(120, 220));
+            await sleep(rnd(120, 220), runId);
             if (!running || !(getAutoRun() || {}).active) return false;
-            return autoAdvance(depth + 1);
+            return autoAdvance(depth + 1, runId);
         }
         st.stuck = 0;
         st.lastTarget = targetKey;
-        // 推进锚点到已定位的新目录，避免后续每次都从头扫描整棵目录树
         st.startCatalogId = next.catalogId;
         st.startContentId = null;
-        setAutoRun(st);
+        throwIfCancelled(runId);
+        setAutoRun(st, runId);
         log('autoAdvance 跳转', { from: r && r.contentId, to: targetKey, title: next.title });
         status('自动刷课 → 下一节：' + String(next.title).slice(0, 18)
             + '（已处理 ' + doneSet.size + ' 项，剩余待刷）');
-        await sleep(rnd(600, 1000));
+        await sleep(rnd(600, 1000), runId);
         if (!running || !(getAutoRun() || {}).active) return false;
-        gotoContent(courseId, next.catalogId, next.contentId);
+        gotoContent(courseId, next.catalogId, next.contentId, runId);
         return true;
     }
 
     // 启动自动刷课（课程页与阅读器页都可调用）
-    async function startAutoRun() {
+    async function startAutoRun(runId) {
+        throwIfCancelled(runId);
         const courseId = await resolveCourseId();
+        throwIfCancelled(runId);
         if (!courseId) {
             status('未能确定课程：请进入课程内页，或在面板「课程」下拉中选择一门');
             return false;
@@ -2919,7 +3234,7 @@ function __TSH_NEW_ENGINE__() {
         if (startContent) st.done.push(String(startContent));
         if (r && r.contentId) st.done = Array.from(new Set(st.done.concat([String(r.contentId)])));
         if (startCat || startContent) { st.startCatalogId = startCat; st.startContentId = startContent; }
-        setAutoRun(st);
+        setAutoRun(st, runId);
 
         if (r) {
             // 已在阅读器：先处理当前节，其尾部会自动推进
@@ -2928,14 +3243,15 @@ function __TSH_NEW_ENGINE__() {
         }
         // 在课程页：定位到第一项待处理内容
         status(ignoreProgress ? '自动刷课：无视完成度，正在查找首节内容...' : '自动刷课：正在查找进度不足的内容...');
-        const next = await findNextTarget(courseId, new Set(), ignoreProgress);
+        const next = await findNextTarget(courseId, new Set(), ignoreProgress, null, runId);
+        throwIfCancelled(runId);
         if (!(getAutoRun() || {}).active) return false;
-        if (next && next.error) { status('自动刷课：' + next.error); setAutoRun(null); return false; }
-        if (!next) { status('★ 该课程已无未完成内容'); setAutoRun(null); return false; }
+        if (next && next.error) { status('自动刷课：' + next.error); setAutoRun(null, runId); return false; }
+        if (!next) { status('★ 该课程已无未完成内容'); setAutoRun(null, runId); return false; }
         status('自动刷课 → 首节：' + String(next.title).slice(0, 18));
-        await sleep(rnd(400, 700));
+        await sleep(rnd(400, 700), runId);
         if (!(getAutoRun() || {}).active) return false;
-        gotoContent(courseId, next.catalogId, next.contentId);
+        gotoContent(courseId, next.catalogId, next.contentId, runId);
         return 'navigated';
     }
     //
@@ -2948,10 +3264,12 @@ function __TSH_NEW_ENGINE__() {
     //   4. 题卡不只列前 5 条，另给题型分布汇总。
 
     // 等待内容渲染稳定：连续两次采样题卡数不再增长，或超时
-    async function waitForStableRender(maxMs) {
+    async function waitForStableRender(maxMs, runId) {
+        throwIfCancelled(runId);
         const deadline = Date.now() + (maxMs || 6000);
         let prev = -1, stable = 0;
         while (Date.now() < deadline) {
+            throwIfCancelled(runId);
             const n = $(SEL.exerciseItem).length;
             if (n > 0 && n === prev) {
                 stable++;
@@ -2960,7 +3278,7 @@ function __TSH_NEW_ENGINE__() {
                 stable = 0;
             }
             prev = n;
-            await sleep(400);
+            await sleep(400, runId);
         }
         return { stable: false, items: $(SEL.exerciseItem).length, waited: true };
     }
@@ -3214,7 +3532,8 @@ function __TSH_NEW_ENGINE__() {
     let statusEl = null;
     const MAX_ROUNDS = 500;
 
-    async function doOneRound() {
+    async function doOneRound(runId) {
+        throwIfCancelled(runId);
         // 限流冷却（站点自身无退避，必须由脚本控制节奏）
         if (isRateLimited()) {
             status('限流冷却中 ' + rateLimitRemainSec() + 's，稍后自动继续');
@@ -3231,7 +3550,8 @@ function __TSH_NEW_ENGINE__() {
             invalidRounds++;
             if (invalidRounds >= 10) {
                 const reported = await reportIssue('核心 DOM 探针连续 10 轮未命中');
-                stopRun('脚本可能已失效（站点结构不匹配），' + (reported ? '已自动上报 issue' : '请检查/更新脚本'));
+                throwIfCancelled(runId);
+                stopRun('脚本可能已失效（站点结构不匹配），' + (reported ? '已自动上报 issue' : '请检查/更新脚本'), runId);
                 return 'stop';
             }
             status('页面结构异常（' + invalidRounds + '/10），等待确认...');
@@ -3240,13 +3560,14 @@ function __TSH_NEW_ENGINE__() {
         }
 
         roundCount++;
-        if (roundCount > MAX_ROUNDS) { stopRun('达到最大轮次保护(' + MAX_ROUNDS + ')，已停止'); return 'stop'; }
+        if (roundCount > MAX_ROUNDS) { stopRun('达到最大轮次保护(' + MAX_ROUNDS + ')，已停止', runId); return 'stop'; }
 
         // 0) 判分策略 —— 必须在作答之前分清模式
         //
         // 自由模式记「末次」、闯关模式记「最高」，这直接决定反复提交的后果。
         // 读不到策略时按最保守处理（不试错），宁可少做也不冒险改成绩。
-        const policy = await loadCoursePolicy();
+        const policy = await loadCoursePolicy(false, runId);
+        throwIfCancelled(runId);
         const strat = strategyOf(policy);
         if (!policy || !policy.loaded) {
             status('未能读取课程设置（' + ((policy && policy.error) || '未知') + '），本次按最保守策略执行');
@@ -3259,12 +3580,17 @@ function __TSH_NEW_ENGINE__() {
         // 取题前先等题卡渲染稳定（issue #2 实测反馈）：
         // 页面内容异步加载，首轮可能只渲染出 2 个题卡而实际有 17 个。
         // 若按未稳定的快照推进，只会处理其中一小部分内容。
-        await waitForStableRender(5000);
+        await waitForStableRender(5000, runId);
 
-        const data = await loadCurrentExercise();
+        const data = await loadCurrentExercise(runId);
+        throwIfCancelled(runId);
+        if (!isRouteStill(route)) {
+            stopRun('检测到页面章节已切换，已停止操作以防数据错配', runId);
+            return 'stop';
+        }
         if (!data) {
             noProgressRounds++;
-            if (noProgressRounds >= 3) { noProgressRounds = 0; stopRun('连续取题失败，已停止'); return 'stop'; }
+            if (noProgressRounds >= 3) { noProgressRounds = 0; stopRun('连续取题失败，已停止', runId); return 'stop'; }
             return 'wait';
         }
 
@@ -3282,18 +3608,21 @@ function __TSH_NEW_ENGINE__() {
                     apiSpeechTypes: speechQs.map(q => q.type),
                     allTypes: leafQuestions.map(q => q.type)
                 });
-                await sleep(rnd(600, 1000));
+                await sleep(rnd(600, 1000), runId);
                 // 标记内容完成并尝试翻页，让用户自行处理语音题
-                if (route.catalogId) await apiMarkContentDone(route.bizId, route.catalogId, route.contentId || 0);
+                if (!isRouteStill(route)) { stopRun('检测到页面章节已切换，已停止操作以防数据错配', runId); return 'stop'; }
+            if (route.catalogId) await apiMarkContentDone(route.bizId, route.catalogId, route.contentId || 0, runId);
+                throwIfCancelled(runId);
                 if ((getAutoRun() || {}).active) {
                     noProgressRounds = 0;
                     status('跳过语音题，交由自动刷课推进下一节');
                     return 'done';
                 }
-                const movedBySpeech = await clickPagination('next');
+                const movedBySpeech = await clickPagination('next', runId);
+                throwIfCancelled(runId);
                 if (!movedBySpeech) {
                     noProgressRounds++;
-                    if (noProgressRounds >= 3) { noProgressRounds = 0; stopRun('遇到语音题且无法翻页，已停止'); return 'stop'; }
+                    if (noProgressRounds >= 3) { noProgressRounds = 0; stopRun('遇到语音题且无法翻页，已停止', runId); return 'stop'; }
                     return 'wait';
                 } else { noProgressRounds = 0; }
                 return 'done';
@@ -3308,9 +3637,9 @@ function __TSH_NEW_ENGINE__() {
                 // 路径 1：页面下发了答案就直接填。
                 // 注意：标准答案只在作答次数达到 errorNumShow 后才由服务端下发，
                 // 未必在首次取题时就有（见 DEVELOPMENT §11.3）。
-                const r = await fillByAnswerMap();
+                const r = await fillByAnswerMap(runId);
                 log('页面答案填充结果', r);
-                await sleep(rnd(300, 600));
+                await sleep(rnd(300, 600), runId);
 
                 // 路径 2：AI 补答 —— **只针对主观题**。
                 //
@@ -3330,10 +3659,10 @@ function __TSH_NEW_ENGINE__() {
                 if (subjectiveLeft.length) {
                     if (aiEnabled()) {
                         status('主观题 ' + subjectiveLeft.length + ' 道（服务端不下发答案），改用 AI 作答');
-                        const ai = await fillByAI(subjectiveLeft);
+                        const ai = await fillByAI(subjectiveLeft, runId);
                         log('AI 补答结果', ai);
                         if (ai.failed && ai.failed.length) log('AI 未覆盖的题', ai.failed);
-                        await sleep(rnd(400, 800));
+                        await sleep(rnd(400, 800), runId);
                     } else {
                         status('本节含 ' + subjectiveLeft.length + ' 道主观题，服务端不下发答案 —— 需配置 AI 才能作答');
                     }
@@ -3375,7 +3704,9 @@ function __TSH_NEW_ENGINE__() {
                                 + ' —— 保持当前答案不变，只补空白，拿到服务端答案后闭环覆盖');
                         }
                         status('试错取答案：服务端在答错 ' + threshold + ' 次后下发标准答案');
-                        const got = await retryUntilAnswer(route, questions, threshold);
+                        const got = await retryUntilAnswer(route, questions, threshold, runId);
+                        throwIfCancelled(runId);
+                        if (!isRouteStill(route)) { stopRun('检测到页面章节已切换，已停止操作以防数据错配', runId); return 'stop'; }
                         if (got) { noProgressRounds = 0; return 'done'; }
                         status('试错未取得标准答案，按当前作答提交');
                         left = flattenLeafQuestions((currentResp && currentResp.questionVOList) || questions).filter(q => !hasUserAnswer(q));
@@ -3389,14 +3720,17 @@ function __TSH_NEW_ENGINE__() {
                         status('本节 ' + left.length + ' 题无法自动作答（题型：' + leftTypes + '），跳过并继续下一节');
                         return 'done';
                     }
-                    stopRun('仍有 ' + left.length + ' 题无法作答，已停止以免空提交。');
+                    stopRun('仍有 ' + left.length + ' 题无法作答，已停止以免空提交。', runId);
                     return 'stop';
                 }
 
-                const submitted = await submitAnswers();
-                if (!submitted) {
+                if (!isRouteStill(route)) { stopRun('检测到页面章节已切换，已停止操作以防数据错配', runId); return 'stop'; }
+                const subRes = await submitAnswersDetailed(runId, route);
+                throwIfCancelled(runId);
+                if (!subRes.ok) {
+                    if (subRes.status === 'pending_confirm') { stopRun('页面弹出二次确认框，请手动确认后再继续', runId); return 'stop'; }
                     noProgressRounds++;
-                    if (noProgressRounds >= 3) { noProgressRounds = 0; stopRun('连续提交失败，已停止'); return 'stop'; }
+                    if (noProgressRounds >= 3) { noProgressRounds = 0; stopRun('连续提交未确认成功（' + subRes.status + '），已停止', runId); return 'stop'; }
                     return 'wait';
                 }
                 noProgressRounds = 0;
@@ -3423,22 +3757,26 @@ function __TSH_NEW_ENGINE__() {
 
             if (redoList.length) {
                 status('本节有 ' + redoList.length + ' 题答错且服务端已下发标准答案，重做覆盖');
-                if (await ensureEditableState()) {
-                    const rr = await fillByAnswerMap();
+                if (await ensureEditableState(runId)) {
+                    const rr = await fillByAnswerMap(runId);
                     log('重做回填', rr);
                     if (rr.filled) {
-                        await sleep(rnd(400, 800));
-                        const okRedo = await submitAnswers();
-                        if (!okRedo) {
+                        await sleep(rnd(400, 800), runId);
+                        if (!isRouteStill(route)) { stopRun('检测到页面章节已切换，已停止操作以防数据错配', runId); return 'stop'; }
+                        const redoRes = await submitAnswersDetailed(runId, route);
+                        throwIfCancelled(runId);
+                        if (!redoRes.ok) {
+                            if (redoRes.status === 'pending_confirm') { stopRun('页面弹出二次确认框，请手动确认后再继续', runId); return 'stop'; }
                             noProgressRounds++;
-                            if (noProgressRounds >= 3) { noProgressRounds = 0; stopRun('连续重做提交失败，已停止'); return 'stop'; }
+                            if (noProgressRounds >= 3) { noProgressRounds = 0; stopRun('连续重做提交未确认成功（' + redoRes.status + '），已停止', runId); return 'stop'; }
                             return 'wait';
                         }
                         noProgressRounds = 0;
                         if (!hasWrongNoAnsBefore) return 'done';
                         // 同节还有答错未下发答案的题：重新取题后继续走 wrongNoAns 试错
-                        await sleep(rnd(1000, 1800));
-                        await loadCurrentExercise();
+                        await sleep(rnd(1000, 1800), runId);
+                        await loadCurrentExercise(runId);
+                        throwIfCancelled(runId);
                     } else {
                         status('重做未能填入答案（可能在查看态下无可写元素）');
                     }
@@ -3465,7 +3803,9 @@ function __TSH_NEW_ENGINE__() {
                     status('本节有 ' + wrongNoAns.length + ' 题答错但未下发答案，且缺少 errorNumShow，跳过试错');
                 } else {
                     status('本节有 ' + wrongNoAns.length + ' 题答错且未下发答案，试错取答案（阈值 ' + threshold + ' 次）');
-                    const got = await retryUntilAnswer(route, (currentResp && currentResp.questionVOList) || questions, threshold);
+                    const got = await retryUntilAnswer(route, (currentResp && currentResp.questionVOList) || questions, threshold, runId);
+                    throwIfCancelled(runId);
+                    if (!isRouteStill(route)) { stopRun('检测到页面章节已切换，已停止操作以防数据错配', runId); return 'stop'; }
                     if (got) {
                         noProgressRounds = 0;
                         return 'done';
@@ -3476,12 +3816,15 @@ function __TSH_NEW_ENGINE__() {
 
             status('本节已作答完成（成绩记' + strat.gradeBy + '），推进下一节');
             noProgressRounds = 0;
-            if (route.catalogId) await apiMarkContentDone(route.bizId, route.catalogId, route.contentId || 0);
+            if (!isRouteStill(route)) { stopRun('检测到页面章节已切换，已停止操作以防数据错配', runId); return 'stop'; }
+            if (route.catalogId) await apiMarkContentDone(route.bizId, route.catalogId, route.contentId || 0, runId);
+            throwIfCancelled(runId);
             if ((getAutoRun() || {}).active) return 'done';
-            const movedNext = await clickPagination('next');
+            const movedNext = await clickPagination('next', runId);
+            throwIfCancelled(runId);
             if (!movedNext) {
                 noProgressRounds++;
-                if (noProgressRounds >= 3) { noProgressRounds = 0; stopRun('已到最后一页，全部完成'); return 'stop'; }
+                if (noProgressRounds >= 3) { noProgressRounds = 0; stopRun('已到最后一页，全部完成', runId); return 'stop'; }
                 else status('未检测到下一页（' + noProgressRounds + '/3），等待后重试');
                 return 'wait';
             }
@@ -3490,7 +3833,8 @@ function __TSH_NEW_ENGINE__() {
 
         // 2) 无题（阅读类内容）：标记完成 + 翻页
         if (route.catalogId) {
-            await apiMarkContentDone(route.bizId, route.catalogId, route.contentId || 0);
+            await apiMarkContentDone(route.bizId, route.catalogId, route.contentId || 0, runId);
+            throwIfCancelled(runId);
         }
         if ((getAutoRun() || {}).active) {
             noProgressRounds = 0;
@@ -3498,10 +3842,11 @@ function __TSH_NEW_ENGINE__() {
             return 'done';
         }
         status('翻下一页');
-        const moved = await clickPagination('next');
+        const moved = await clickPagination('next', runId);
+        throwIfCancelled(runId);
         if (!moved) {
             noProgressRounds++;
-            if (noProgressRounds >= 3) { noProgressRounds = 0; stopRun('已到最后一页，全部完成'); return 'stop'; }
+            if (noProgressRounds >= 3) { noProgressRounds = 0; stopRun('已到最后一页，全部完成', runId); return 'stop'; }
             else status('未检测到下一页（' + noProgressRounds + '/3），等待后重试');
             return 'wait';
         }
@@ -3509,33 +3854,51 @@ function __TSH_NEW_ENGINE__() {
         return 'done';
     }
 
-    async function loop() {
-        if (!running) return;
+    async function loop(runId) {
+        if (isRunCancelled(runId) || !running) return;
         let res = 'wait';
         try {
-            res = await doOneRound();
+            res = await doOneRound(runId);
         } catch (e) {
+            if (isCancelError(e) || isRunCancelled(runId)) {
+                log('旧任务已取消，静默退出');
+                return;
+            }
             log('轮次异常', e);
             status('轮次异常：' + (e && e.message ? e.message : e));
             res = 'wait';
         }
-        if (!running) return;
+        if (isRunCancelled(runId) || !running) return;
         // 仅在当前节真正完成或主动跳过（res === 'done'）时推进下一节；
         // 限流冷却、取题失败、提交失败或异常时绝不标记 done / 跳走。
         if (res === 'done' && (getAutoRun() || {}).active) {
-            const advanced = await autoAdvance();
-            if (advanced) return;
+            try {
+                const advanced = await autoAdvance(0, runId);
+                if (advanced) return;
+            } catch (e) {
+                if (isCancelError(e) || isRunCancelled(runId)) {
+                    log('自动推进已取消，静默退出');
+                    return;
+                }
+                log('推进异常', e);
+                status('推进异常：' + (e && e.message ? e.message : e));
+            }
         }
-        if (running) timer = setTimeout(loop, rnd(6000, 10000));
+        if (!isRunCancelled(runId) && running) {
+            timer = setTimeout(() => loop(runId), rnd(6000, 10000));
+        }
     }
 
-    function stopRun(msg) {
+    function stopRun(msg, runId) {
+        // 若由已过期的旧任务调用，禁止它停掉新启动的任务
+        if (runId && isRunCancelled(runId)) return;
         running = false;
+        cancelActiveRun();
         if (timer) { clearTimeout(timer); timer = null; }
         setAutoRun(null);                        // 停止时一并清掉跨页状态
         const b = $1('#b6-start');
         if (b) b.textContent = '开始刷课';
-        status(msg || '已停止');
+        if (msg !== null) status(msg || '已停止');
     }
 
     function status(m) {
@@ -3681,20 +4044,27 @@ function __TSH_NEW_ENGINE__() {
         mkDrag($1('#b6-s-hd'), sp);
 
         let starting = false;
+        let oneBusy = false;
         $1('#b6-start').addEventListener('click', async () => {
             const b = $1('#b6-start');
             if (running || (getAutoRun() || {}).active) { starting = false; stopRun('已停止'); return; }
-            if (starting) return;
+            if (starting || oneBusy) { status('单轮任务执行中，请先停止或等待完成'); return; }
             starting = true;
+            const { id: runId } = beginRun();
             running = true; roundCount = 0; noProgressRounds = 0; invalidRounds = 0;
             b.textContent = '停止';
             try {
-                const ok = await startAutoRun();
-                if (!ok) { running = false; b.textContent = '开始刷课'; return; }
+                const ok = await startAutoRun(runId);
+                if (isRunCancelled(runId) || !running) return;
+                if (!ok) { stopRun(null, runId); return; }
                 if (ok === 'navigated') { status('正在跳转到首节...'); return; }
-                if (!running) return;
                 status('运行中（自动连续刷课）');
-                loop();
+                loop(runId);
+            } catch (e) {
+                if (!isCancelError(e) && !isRunCancelled(runId)) {
+                    log('启动异常', e);
+                    stopRun('启动异常：' + (e && e.message ? e.message : e), runId);
+                }
             } finally {
                 starting = false;
             }
@@ -3707,19 +4077,22 @@ function __TSH_NEW_ENGINE__() {
                 status(igEl.checked ? '已开启：无视目录完成度（100% 也进入）' : '已关闭：仅刷未完成目录');
             });
         }
-        let oneBusy = false;
         $1('#b6-one').addEventListener('click', async () => {
-            if (running || oneBusy) { status('正在执行中，请稍候...'); return; }
+            if (running || starting) { status('自动刷课运行中，请先停止'); return; }
+            if (oneBusy) { cancelActiveRun(); oneBusy = false; status('已取消当前单轮执行'); return; }
             oneBusy = true;
+            const { id: runId } = beginRun();
             status('执行一轮...');
             try {
-                const res = await doOneRound();
-                if (res === 'done') status('本轮完成');
+                const res = await doOneRound(runId);
+                if (!isRunCancelled(runId) && res === 'done') status('本轮完成');
             } catch (e) {
-                log('单轮异常', e);
-                status('执行异常：' + (e && e.message ? e.message : e));
+                if (!isCancelError(e) && !isRunCancelled(runId)) {
+                    log('单轮异常', e);
+                    status('执行异常：' + (e && e.message ? e.message : e));
+                }
             } finally {
-                oneBusy = false;
+                if (_activeRunId === runId) { _activeRunId = 0; oneBusy = false; }
             }
         });
         $1('#b6-x').addEventListener('click', () => {
@@ -3868,11 +4241,12 @@ function __TSH_NEW_ENGINE__() {
         if (ctx && st.courseId && String(ctx) !== String(st.courseId)) return;
         setTimeout(() => {
             if (!(getAutoRun() || {}).active) return;
+            const { id: runId } = beginRun();
             const b = $1('#b6-start');
             if (b) b.textContent = '停止';
             running = true; roundCount = 0; noProgressRounds = 0; invalidRounds = 0;
             status('自动刷课：已恢复运行（已处理 ' + ((st.done || []).length) + ' 项）');
-            loop();
+            loop(runId);
         }, 2200);
     })();
 
@@ -3936,7 +4310,7 @@ function __TSH_OLD_ENGINE__() {
 
     // ================= 脚本有效性检测 + GitHub Issue 上报 =================
     // 用途：开源托管时，若网站改版导致脚本失效，自动向 GitHub 发 issue（需用户同意；24h 去重防刷）
-    const SCRIPT_VERSION = '2.3.1'; // 与 @version 保持一致
+    const SCRIPT_VERSION = '2.3.2'; // 与 @version 保持一致
     const REPORT_KEY = 'tsh_auto_brush_report';
     let reportConfig = { consent: null, consentVersion: '', enabled: false, owner: '', repo: '', token: '', lastReport: 0 };
     function loadReportConfig() {
@@ -5360,19 +5734,19 @@ function __TSH_OLD_ENGINE__() {
 
     // 供排错使用：在 Console 里执行 window.__TSH_BRUSH__ 可查看状态
     globalThis.__TSH_BRUSH__ = {
-        version: '2.3.1',
+        version: '2.3.2',
         engine: isNewSite ? 'new' : (isLegacySite ? 'legacy' : 'idle'),
         path: path
     };
 
     if (isNewSite) {
-        try { console.log('[刷课] 检测到新版站点，启动新版引擎 v2.3.1'); } catch (e) {}
+        try { console.log('[刷课] 检测到新版站点，启动新版引擎 v2.3.2'); } catch (e) {}
         __TSH_NEW_ENGINE__();
         return;
     }
 
     if (isLegacySite) {
-        try { console.log('[刷课] 检测到旧站 /legacy/，启动旧站引擎 v2.3.1'); } catch (e) {}
+        try { console.log('[刷课] 检测到旧站 /legacy/，启动旧站引擎 v2.3.2'); } catch (e) {}
         __TSH_OLD_ENGINE__();
         return;
     }

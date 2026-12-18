@@ -1,6 +1,6 @@
 <h1 align="center">🛠️ TSH自动刷课</h1>
 
-<p align="center"><strong>v2.3.1 · 双引擎版 · Fork 修改版</strong></p>
+<p align="center"><strong>v2.3.2 · 双引擎版 · Fork 修改版</strong></p>
 
 > 本仓库基于 [WASD258-jpg/tsh-auto-brush](https://github.com/WASD258-jpg/tsh-auto-brush)（`v2.3.0`）Fork 并于 **2026-12-18** 进行了修改，继续遵循 `GPL-3.0-only` 协议。完整改动见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -12,7 +12,7 @@
 <p align="center">
   <a href="https://github.com/theoriginblack/tsh-auto-brush/stargazers"><img src="https://img.shields.io/github/stars/theoriginblack/tsh-auto-brush?logo=github&label=Stars" alt="GitHub stars"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-3b82f6?style=flat" alt="GPL-3.0-only"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/%E7%89%88%E6%9C%AC-v2.3.1-16a34a" alt="Version"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/%E7%89%88%E6%9C%AC-v2.3.2-16a34a" alt="Version"></a>
   <a href="https://www.tampermonkey.net/"><img src="https://img.shields.io/badge/Tampermonkey-Userscript-00485B?logo=tampermonkey&logoColor=fff" alt="Tampermonkey"></a>
   <br>
   <img src="https://img.shields.io/badge/JavaScript-F7DF1E?logo=javascript&logoColor=000" alt="JavaScript">
@@ -30,7 +30,7 @@
 >
 > - 如先前装过原仓库或旧版同名脚本，请先**停用或删除**，避免重复注入面板或被旧版覆盖。
 > - 本版声明了 `GM_getValue`、`GM_setValue`、`GM_xmlhttpRequest`（用于隔离存储密钥与绕过 CORS），首次运行若弹出跨域授权提示请允许。
-> - 装完可用「结构自检」按钮确认版本：面板标题栏会显示 `v2.3.1`。
+> - 装完可用「结构自检」按钮确认版本：面板标题栏会显示 `v2.3.2`。
 
 ### 本 Fork 核心增强与修复（相对上游 v2.3.0）
 
@@ -71,7 +71,8 @@
 
 | 版本 | 说明 |
 | --- | --- |
-| **v2.3.1** | **Fork 修复与增强版**（2026-12-18）—— 见 [CHANGELOG.md](CHANGELOG.md) |
+| **v2.3.2** | **Fork 稳定性加固版**（2026-12-18）—— 任务取消、SPA 切章防错配、提交状态机、互斥与状态所有权，见 [CHANGELOG.md](CHANGELOG.md) |
+| v2.3.1 | Fork 修复与增强版（2026-12-18）—— 见 [CHANGELOG.md](CHANGELOG.md) |
 | v2.3.0 | 策略感知版（上游基线）—— 作答前先分清学习模式，仅在安全模式下试错 |
 | v2.1.0 | 双引擎版 —— 新旧两站通用 |
 | v2.0.0 | 仅新版。已被 v2.1.0 取代 |
@@ -494,7 +495,8 @@ https://www.tsinghuaelt.com/legacy/login?appId=user_center&sign=<账号>##<密�
 
 | 版本 | 覆盖范围 | 状态 |
 | --- | --- | --- |
-| **v2.3.1（当前）** | **新版 + 旧站** | ✅ **装这个** |
+| **v2.3.2（当前）** | **新版 + 旧站** | ✅ **装这个** |
+| v2.3.1 | 新版 + 旧站 | 已被取代 |
 | v2.3.0（上游） | 新版 + 旧站 | 上游基线版本 |
 | v2.1.0 及更早 | 仅单一站点 / 未经实测 | ❌ 已被取代，不要装 |
 
@@ -502,13 +504,14 @@ https://www.tsinghuaelt.com/legacy/login?appId=user_center&sign=<账号>##<密�
 > v2.0.0 只改了新版，v1.1.2 只服务旧站，用户得自己判断装哪个 —— 那正是 v2.1.0 要消灭的摩擦。
 >
 > **提醒**：如果你的 Tampermonkey 里还留着 v1.1.2 或 v2.0.0，建议删掉旧的那份，
-> 只保留 v2.3.1（同名脚本装两份会重复注入面板）。
+> 只保留 v2.3.2（同名脚本装两份会重复注入面板）。
 
 ## 版本历史
 
 | 版本 | 说明 |
 | --- | --- |
-| **2.3.1** | **Fork 修复与增强版**（2026-12-18）：无视完成度开关、错题自动试错、中间启动锚点与 SPA `contentId` 感知、隐藏旧章节 DOM 隔离、组合题/多行判断/多选/拖拽/填空 `/` 备选/下拉题修复、`GM_*` 权限隔离与沙箱兼容，详见 [CHANGELOG.md](CHANGELOG.md) |
+| **2.3.2** | **Fork 稳定性加固版**（2026-12-18）：`runId` + `AbortController` 真正取消在途任务、SPA 切章路由快照防数据错配、`submitAnswersDetailed` 提交状态机（区分成功/待确认/失败/未知）、单轮与连续执行双向互斥、`setAutoRun` 写入所有权保护，详见 [CHANGELOG.md](CHANGELOG.md) |
+| 2.3.1 | **Fork 修复与增强版**（2026-12-18）：无视完成度开关、错题自动试错、中间启动锚点与 SPA `contentId` 感知、隐藏旧章节 DOM 隔离、组合题/多行判断/多选/拖拽/填空 `/` 备选/下拉题修复、`GM_*` 权限隔离与沙箱兼容，详见 [CHANGELOG.md](CHANGELOG.md) |
 | 2.3.0 | **策略感知版（上游基线）**：作答前先读取课程判分口径（`learnMode` / `freeShowAnswer` / `errorNumShow` / `caculateToGrade`），据此决定策略——**闯关模式**（成绩记最高）自动试错取答案；**自由模式**（成绩记末次）不自动试错，无答案时明确停下。修复 `questionAnswerItemVOList` 未合并进 `questionVOList` 导致「已作答」永远判为否的问题，以及由此引发的同一节重复提交 |
 | 2.2.0 | **新站实测修正版**：修正 `content_type` 推断正则、分页容器与选项容器选择器；实现真正的 AI 补答（`aiAsk` 此前从未被调用）；在无答案且未配 AI 时明确停止而非空提交 |
 | 2.1.1 | 依 issue #2 实测反馈修复；引擎源码分离架构（`engines/`） |
