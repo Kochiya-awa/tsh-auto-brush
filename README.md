@@ -10,27 +10,38 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/WASD258-jpg/tsh-auto-brush/stargazers"><img src="https://img.shields.io/github/stars/WASD258-jpg/tsh-auto-brush?logo=github&label=Stars" alt="GitHub stars"></a>
+  <a href="https://github.com/theoriginblack/tsh-auto-brush/stargazers"><img src="https://img.shields.io/github/stars/theoriginblack/tsh-auto-brush?logo=github&label=Stars" alt="GitHub stars"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-3b82f6?style=flat" alt="GPL-3.0-only"></a>
-  <a href="https://github.com/WASD258-jpg/tsh-auto-brush/releases/latest"><img src="https://img.shields.io/badge/%E7%89%88%E6%9C%AC-v2.3.0-16a34a" alt="Version"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/%E7%89%88%E6%9C%AC-v2.3.1-16a34a" alt="Version"></a>
   <a href="https://www.tampermonkey.net/"><img src="https://img.shields.io/badge/Tampermonkey-Userscript-00485B?logo=tampermonkey&logoColor=fff" alt="Tampermonkey"></a>
   <br>
   <img src="https://img.shields.io/badge/JavaScript-F7DF1E?logo=javascript&logoColor=000" alt="JavaScript">
-  <img src="https://img.shields.io/badge/grant-none-lightgrey" alt="grant none">
+  <img src="https://img.shields.io/badge/grant-GM__*-blue" alt="grant GM_*">
   <img src="https://img.shields.io/badge/%E5%8F%8C%E5%BC%95%E6%93%8E-%E6%96%B0%E7%89%88%20%2B%20%E6%97%A7%E7%AB%99-8b5cf6" alt="双引擎">
 </p>
 
 <p align="center">
-  <a href="https://github.com/WASD258-jpg/tsh-auto-brush/releases/latest">下载</a> ·
-  <a href="https://github.com/WASD258-jpg/tsh-auto-brush/issues/new">反馈</a>
+  <a href="https://github.com/theoriginblack/tsh-auto-brush/raw/main/tsh-auto-brush.user.js">一键安装脚本</a> ·
+  <a href="CHANGELOG.md">更新日志</a> ·
+  <a href="https://github.com/theoriginblack/tsh-auto-brush/issues/new">反馈</a>
 </p>
 
-> **安装请走 GitHub Releases**（上方「下载」或 Release Assets 区）。
+> **安装方式**：安装 Tampermonkey / ScriptCat 后，点击上方 **[一键安装脚本](https://github.com/theoriginblack/tsh-auto-brush/raw/main/tsh-auto-brush.user.js)**（或下载仓库根目录的 `tsh-auto-brush.user.js`）。
 >
-> OpenUserJS 上的版本**暂时停留在 v1.1.2（仅支持旧站）**，正在等待站点限流解除后更新。
-> 在它更新到 v2.3.0 之前，**请不要从 OpenUserJS 安装** —— 装到旧版后若你在新版页面上，脚本不会有任何反应。
->
-> 装完可用「结构自检」按钮确认版本：面板标题栏会显示 `v2.3.0`。
+> - 如先前装过原仓库或旧版同名脚本，请先**停用或删除**，避免重复注入面板或被旧版覆盖。
+> - 本版声明了 `GM_getValue`、`GM_setValue`、`GM_xmlhttpRequest`（用于隔离存储密钥与绕过 CORS），首次运行若弹出跨域授权提示请允许。
+> - 装完可用「结构自检」按钮确认版本：面板标题栏会显示 `v2.3.1`。
+
+### 本 Fork 核心增强与修复（相对上游 v2.3.0）
+
+- **无视目录完成度开关**：主面板新增「无视目录完成度（100% 也进入）」勾选框（默认开启），仍保留已答对题（`status === 1`）不覆盖。
+- **错题自动试错**：已作答章节中答错/部分正确且尚未下发答案的客观题，自动走 `retryUntilAnswer()` 试错取答案并覆盖。
+- **中间启动不回跳 & SPA 路由感知**：记录起始锚点（支持父节点 `catalogId` 区间定位），并通过 Resource Timing 捕获页面最新 `/question/echo/content/{id}/answer`，解决阅读器内切目录时地址栏 `contentId` 不变的问题。
+- **隐藏旧章节 DOM 隔离**：仅操作当前可见预览区（`getActivePreviewRoot()`），避免误点 SPA 留在 DOM 中的隐藏旧题卡/按钮。
+- **题型与交互修复**：补齐拖拽题占位试错、组合题子题递归（含 AI 补答）、多行判断题（`judge_advanced`）行识别与查看态先点 `Retry`、多选题（`choice_multiple`）异步逐项勾选、填空 `/` 备选答案拆分（保留网址路径/分数/日期）及下拉题弹层等待。
+- **推进与稳定性**：消除自动刷课翻页打架、跳过非习题项（`type !== 14`）免整页刷新、`doOneRound()` 显式返回状态避免限流/失败时误跳过、修复油猴沙箱 `PointerEvent` 的 `view` 异常及 `#b6-reopen` 关闭后无法展开。
+
+完整明细见 [CHANGELOG.md](CHANGELOG.md)。仓库内的 `DEVELOPMENT.md`、`EVIDENCE.md`、`REVIEW.md`、`REVIEW-FINDINGS.md` 保留为上游 `v2.3.0` 历史基线文档。
 
 ---
 
@@ -234,7 +245,7 @@ v2.3.0 之前不是这样——「开始刷课」只在阅读器页面内生效�
 排查问题时请点面板上的 **「结构自检」**，它会打印路由解析、令牌状态、DOM 探针命中、
 题卡推断题型、按钮状态与取题接口的真实字段。**贴出自检输出即可定位大部分问题。**
 
-- **[新建 issue](https://github.com/WASD258-jpg/tsh-auto-brush/issues/new)**
+- **[新建 issue](https://github.com/theoriginblack/tsh-auto-brush/issues/new)**
 
 > 自检输出**只含**结构与字段名：路由、令牌是否存在（不输出内容）、DOM 命中数、
 > 题型与数量、按钮状态、接口返回的**字段名与长度**。
@@ -346,7 +357,7 @@ DOM 探针命中情况、题卡推断题型、提交/分页按钮状态，以及
 2. API Base URL
 3. API Key：你的密钥
 4. 模型名
-5. 保存（存本地 localStorage，只填一次）
+5. 保存（新版优先存入油猴隔离存储 `GM_setValue`，自动迁移并清理旧 `localStorage` 中的配置，只填一次）
 
 **两种请求格式都支持，按 Base URL 自动识别**：
 
@@ -389,7 +400,7 @@ DOM 探针命中情况、题卡推断题型、提交/分页按钮状态，以及
 - Token 创建：GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens，仓库权限勾选 **Issues: Read and write**
 - 隐私：issue 仅含脚本版本、站点构建版本、已打码的页面路径、检测结果、时间与自检输出
 
-**安全提示**：Token 与 API Key 存本地 localStorage（明文），请使用权限最小化的令牌。
+**安全提示**：新版已将 Token 与 API Key 迁入油猴隔离存储（`GM_getValue` / `GM_setValue`，不再明文暴露在目标网页的 `localStorage`），并通过 `GM_xmlhttpRequest` 绕过 CORS；仍建议使用权限最小化的令牌。
 启用 AI 后题目文本会发送到你配置的 API 服务商；失效上报只发 GitHub。
 
 ---
@@ -483,20 +494,22 @@ https://www.tsinghuaelt.com/legacy/login?appId=user_center&sign=<账号>##<密�
 
 | 版本 | 覆盖范围 | 状态 |
 | --- | --- | --- |
-| **v2.3.0（当前）** | **新版 + 旧站** | ✅ **装这个** |
+| **v2.3.1（当前）** | **新版 + 旧站** | ✅ **装这个** |
+| v2.3.0（上游） | 新版 + 旧站 | 上游基线版本 |
 | v2.1.0 及更早 | 仅单一站点 / 未经实测 | ❌ 已被取代，不要装 |
 
 > 为什么会有"仅单一站点"的版本：双引擎方案是逐步演进出来的。
 > v2.0.0 只改了新版，v1.1.2 只服务旧站，用户得自己判断装哪个 —— 那正是 v2.1.0 要消灭的摩擦。
 >
 > **提醒**：如果你的 Tampermonkey 里还留着 v1.1.2 或 v2.0.0，建议删掉旧的那份，
-> 只保留 v2.3.0（同名脚本装两份会重复注入面板）。
+> 只保留 v2.3.1（同名脚本装两份会重复注入面板）。
 
 ## 版本历史
 
 | 版本 | 说明 |
 | --- | --- |
-| **2.3.0** | **策略感知版**：作答前先读取课程判分口径（`learnMode` / `freeShowAnswer` / `errorNumShow` / `caculateToGrade`），据此决定策略——**闯关模式**（成绩记最高）自动试错取答案；**自由模式**（成绩记末次）不自动试错，无答案时明确停下。修复 `questionAnswerItemVOList` 未合并进 `questionVOList` 导致「已作答」永远判为否的问题，以及由此引发的同一节重复提交 |
+| **2.3.1** | **Fork 修复与增强版**（2026-12-18）：无视完成度开关、错题自动试错、中间启动锚点与 SPA `contentId` 感知、隐藏旧章节 DOM 隔离、组合题/多行判断/多选/拖拽/填空 `/` 备选/下拉题修复、`GM_*` 权限隔离与沙箱兼容，详见 [CHANGELOG.md](CHANGELOG.md) |
+| 2.3.0 | **策略感知版（上游基线）**：作答前先读取课程判分口径（`learnMode` / `freeShowAnswer` / `errorNumShow` / `caculateToGrade`），据此决定策略——**闯关模式**（成绩记最高）自动试错取答案；**自由模式**（成绩记末次）不自动试错，无答案时明确停下。修复 `questionAnswerItemVOList` 未合并进 `questionVOList` 导致「已作答」永远判为否的问题，以及由此引发的同一节重复提交 |
 | 2.2.0 | **新站实测修正版**：修正 `content_type` 推断正则、分页容器与选项容器选择器；实现真正的 AI 补答（`aiAsk` 此前从未被调用）；在无答案且未配 AI 时明确停止而非空提交 |
 | 2.1.1 | 依 issue #2 实测反馈修复；引擎源码分离架构（`engines/`） |
 | 2.1.0 | **双引擎版**：内置新旧两套引擎，按 `location.pathname` 自动分派（`/course_center/` → 新版，`/legacy/` → 旧站），装一次通用。两引擎各包独立 IIFE，20 处同名函数互不干扰 |
